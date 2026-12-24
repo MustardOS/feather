@@ -1,0 +1,484 @@
+diff --git a/core/src/display_object/graphic.rs b/core/src/display_object/graphic.rs
+index 8b139136..0d878dbf 100644
+--- a/core/src/display_object/graphic.rs
++++ b/core/src/display_object/graphic.rs
+@@ -7,9 +7,10 @@ use crate::context::{RenderContext, UpdateContext};
+ use crate::display_object::{BoundsMode, DisplayObjectBase};
+ use crate::drawing::Drawing;
+ use crate::library::MovieLibrarySource;
++use crate::outline::Outline;
+ use crate::prelude::*;
+-use crate::tag_utils::SwfMovie;
+-use crate::tessellation_cache::TessellationCache;
++use crate::tag_utils::{SwfMovie, SwfSlice};
++use crate::tessellation_cache::SharedTessellationCache;
+ use crate::vminterface::Instantiator;
+ use core::fmt;
+ use gc_arena::barrier::unlock;
+@@ -51,21 +52,15 @@ impl<'gc> Graphic<'gc> {
+     pub fn from_swf_tag(
+         context: &mut UpdateContext<'gc>,
+         swf_shape: swf::Shape,
+-        movie: Arc<SwfMovie>,
++        tag: SwfSlice,
+     ) -> Self {
+-        let library = context.library.library_for_movie(movie.clone()).unwrap();
+         let shared = GraphicShared {
+             id: swf_shape.id,
+             shape_bounds: swf_shape.shape_bounds,
+             edge_bounds: swf_shape.edge_bounds,
+-            render_handle: Some(
+-                context
+-                    .renderer
+-                    .register_shape((&swf_shape).into(), &MovieLibrarySource { library }),
+-            ),
+-            shape: swf_shape,
+-            movie,
+-            scaled_handle: RefCell::new(TessellationCache::new()),
++            outline: Outline::new(&swf_shape, tag.start..tag.end),
++            movie: tag.movie,
++            scaled_handle: SharedTessellationCache::new(),
+         };
+ 
+         Graphic(Gc::new(
+@@ -86,21 +81,9 @@ impl<'gc> Graphic<'gc> {
+             id: 0,
+             shape_bounds: Default::default(),
+             edge_bounds: Default::default(),
+-            render_handle: None,
+-            shape: swf::Shape {
+-                version: 32,
+-                id: 0,
+-                shape_bounds: Default::default(),
+-                edge_bounds: Default::default(),
+-                flags: swf::ShapeFlag::empty(),
+-                styles: swf::ShapeStyles {
+-                    fill_styles: Vec::new(),
+-                    line_styles: Vec::new(),
+-                },
+-                shape: Vec::new(),
+-            },
++            outline: Outline::empty(),
+             movie: context.root_swf.clone(),
+-            scaled_handle: RefCell::new(TessellationCache::new()),
++            scaled_handle: SharedTessellationCache::new(),
+         };
+ 
+         Graphic(Gc::new(
+@@ -135,44 +118,39 @@ impl<'gc> Graphic<'gc> {
+     fn get_or_retessellate_handle(
+         self,
+         context: &mut RenderContext,
+-        base_handle: &ShapeHandle,
+         current_scale: f32,
+-    ) -> ShapeHandle {
++    ) -> Option<ShapeHandle> {
+         // Since graphics are created from a shared shape, we may be able to reuse a
+         // cached tessellation from another instance at a similar scale.
+         let shared = self.0.shared.get();
+ 
+-        {
+-            let mut cache = shared.scaled_handle.borrow_mut();
+-            if let Some(handle) = cache.find_near_and_touch(current_scale) {
+-                // Found a cached handle at a similar scale; reuse it.
+-                return handle;
+-            }
++        if let Some(handle) = shared.scaled_handle.find_near_and_touch(current_scale) {
++            // Found a cached handle at a similar scale; reuse it.
++            return Some(handle);
+         }
+ 
+         // Retessellate at the new scale
+         let library = context.library.library_for_movie(shared.movie.clone());
+         if let Some(library) = library {
++            let shape = shared.outline.read(&shared.movie)?;
+             let new_handle = context.renderer.register_shape_with_scale(
+-                (&shared.shape).into(),
++                (&*shape).into(),
+                 &MovieLibrarySource { library },
+                 current_scale,
+             );
+ 
+-            {
+-                let mut cache = shared.scaled_handle.borrow_mut();
+-                tracing::debug!(
+-                    "Graphic id={} retessellated: new_scale={:.2}, cache_size={}",
+-                    shared.id,
+-                    current_scale,
+-                    cache.len()
+-                );
+-                cache.insert(current_scale, new_handle.clone());
+-            }
++            tracing::debug!(
++                "Graphic id={} retessellated: new_scale={:.2}",
++                shared.id,
++                current_scale,
++            );
++            shared
++                .scaled_handle
++                .insert(current_scale, new_handle.clone());
+ 
+-            new_handle
++            Some(new_handle)
+         } else {
+-            base_handle.clone()
++            None
+         }
+     }
+ }
+@@ -255,7 +233,7 @@ impl<'gc> TDisplayObject<'gc> for Graphic<'gc> {
+ 
+         if let Some(drawing) = self.0.drawing.get() {
+             drawing.borrow().render(context);
+-        } else if let Some(base_handle) = self.0.shared.get().render_handle.clone() {
++        } else if !self.0.shared.get().outline.is_empty() {
+             let transform = context.transform_stack.transform();
+ 
+             // Calculate the current scale from the transform, to determine if
+@@ -265,9 +243,9 @@ impl<'gc> TDisplayObject<'gc> for Graphic<'gc> {
+             let scale_y = f32::abs(matrix.b + matrix.d);
+             let current_scale = ((scale_x * scale_x + scale_y * scale_y) / 2.0).sqrt();
+ 
+-            let handle = self.get_or_retessellate_handle(context, &base_handle, current_scale);
+-
+-            context.commands.render_shape(handle, transform)
++            if let Some(handle) = self.get_or_retessellate_handle(context, current_scale) {
++                context.commands.render_shape(handle, transform);
++            }
+         }
+     }
+ 
+@@ -290,8 +268,11 @@ impl<'gc> TDisplayObject<'gc> for Graphic<'gc> {
+                     return true;
+                 }
+             } else {
+-                let shape = &self.0.shared.get().shape;
+-                return ruffle_render::shape_utils::shape_hit_test(shape, point, &local_matrix);
++                let shared = self.0.shared.get();
++                let shape = shared.outline.read_and_keep(&shared.movie);
++                return shape.is_some_and(|shape| {
++                    ruffle_render::shape_utils::shape_hit_test(&shape, point, &local_matrix)
++                });
+             }
+         }
+ 
+@@ -337,11 +318,10 @@ impl<'gc> TDisplayObject<'gc> for Graphic<'gc> {
+ #[collect(require_static)]
+ struct GraphicShared {
+     id: CharacterId,
+-    shape: swf::Shape,
+-    render_handle: Option<ShapeHandle>,
++    outline: Outline,
+     shape_bounds: Rectangle<Twips>,
+     edge_bounds: Rectangle<Twips>,
+     movie: Arc<SwfMovie>,
+     #[collect(require_static)]
+-    scaled_handle: RefCell<TessellationCache>,
++    scaled_handle: SharedTessellationCache,
+ }
+diff --git a/core/src/display_object/movie_clip.rs b/core/src/display_object/movie_clip.rs
+index 425edf85..d3c62e03 100644
+--- a/core/src/display_object/movie_clip.rs
++++ b/core/src/display_object/movie_clip.rs
+@@ -3538,9 +3538,10 @@ impl<'gc, 'a> MovieClipShared<'gc> {
+         reader: &mut SwfStream<'a>,
+         version: u8,
+     ) -> Result<(), Error> {
++        let tag = self.swf.resize_to_reader(reader);
+         let swf_shape = reader.read_define_shape(version)?;
+         let id = swf_shape.id;
+-        let graphic = Graphic::from_swf_tag(context, swf_shape, self.movie());
++        let graphic = Graphic::from_swf_tag(context, swf_shape, tag);
+         self.library_mut(context)
+             .register_character(id, Character::Graphic(graphic));
+         Ok(())
+diff --git a/core/src/lib.rs b/core/src/lib.rs
+index d76c1cba..e87adafc 100644
+--- a/core/src/lib.rs
++++ b/core/src/lib.rs
+@@ -36,6 +36,7 @@ pub mod loader;
+ mod local_connection;
+ mod net_connection;
+ mod orphan_manager;
++mod outline;
+ pub mod pixel_bender;
+ mod player;
+ mod prelude;
+diff --git a/core/src/outline.rs b/core/src/outline.rs
+new file mode 100644
+index 00000000..827c394d
+--- /dev/null
++++ b/core/src/outline.rs
+@@ -0,0 +1,74 @@
++use crate::tag_utils::SwfMovie;
++use std::cell::RefCell;
++use std::ops::Range;
++use std::rc::{Rc, Weak};
++
++const MOST_KEPT_RECORDS: usize = 100_000;
++
++type Kept = RefCell<Option<Rc<swf::Shape>>>;
++
++thread_local! {
++    static KEPT: RefCell<(usize, Vec<Weak<Kept>>)> = const { RefCell::new((0, Vec::new())) };
++}
++
++#[derive(Debug)]
++pub(crate) struct Outline {
++    tag: Range<usize>,
++    version: u8,
++    records: usize,
++    kept: Rc<Kept>,
++}
++
++impl Outline {
++    pub(crate) fn new(shape: &swf::Shape, tag: Range<usize>) -> Self {
++        Self {
++            tag,
++            version: shape.version,
++            records: shape.shape.len(),
++            kept: Default::default(),
++        }
++    }
++
++    pub(crate) fn empty() -> Self {
++        Self {
++            tag: 0..0,
++            version: 4,
++            records: 0,
++            kept: Default::default(),
++        }
++    }
++
++    pub(crate) fn is_empty(&self) -> bool {
++        self.records == 0
++    }
++
++    pub(crate) fn read(&self, movie: &SwfMovie) -> Option<Rc<swf::Shape>> {
++        if self.is_empty() {
++            return None;
++        }
++        if let Some(shape) = self.kept.borrow().as_ref() {
++            return Some(shape.clone());
++        }
++        let data = movie.data().get(self.tag.clone())?;
++        let mut reader = swf::read::Reader::new(data, movie.version());
++        reader.read_define_shape(self.version).ok().map(Rc::new)
++    }
++
++    pub(crate) fn read_and_keep(&self, movie: &SwfMovie) -> Option<Rc<swf::Shape>> {
++        let shape = self.read(movie)?;
++        if self.kept.borrow().is_none() {
++            KEPT.with_borrow_mut(|(records, outlines)| {
++                if *records + self.records > MOST_KEPT_RECORDS {
++                    for outline in outlines.drain(..).filter_map(|outline| outline.upgrade()) {
++                        outline.take();
++                    }
++                    *records = 0;
++                }
++                *records += self.records;
++                outlines.push(Rc::downgrade(&self.kept));
++            });
++            self.kept.replace(Some(shape.clone()));
++        }
++        Some(shape)
++    }
++}
+diff --git a/core/src/tessellation_cache.rs b/core/src/tessellation_cache.rs
+index cacd8538..3469ed25 100644
+--- a/core/src/tessellation_cache.rs
++++ b/core/src/tessellation_cache.rs
+@@ -1,4 +1,7 @@
+ use ruffle_render::backend::ShapeHandle;
++use std::cell::{Cell, RefCell};
++use std::rc::{Rc, Weak};
++use std::time::{Duration, Instant};
+ 
+ /// The scale ratio threshold beyond which a graphic or a drawing will be retessellated.
+ const RETESSELLATION_SCALE_THRESHOLD: f32 = 2.0;
+@@ -10,10 +13,76 @@ const RETESSELLATION_SCALE_THRESHOLD_INVERSE: f32 = 1.0 / RETESSELLATION_SCALE_T
+ /// The maximum number of retessellated shapes to cache per original shape.
+ const RETESSELLATION_CACHE_SIZE: usize = 4;
+ 
+-#[derive(Clone, Debug)]
+-pub(crate) struct TessellationCache {
++const MOST_CACHED_BYTES: u64 = 16 << 20;
++const IDLE: Duration = Duration::from_secs(1);
++
++thread_local! {
++    static CACHED_BYTES: Cell<u64> = const { Cell::new(0) };
++    static CACHES: RefCell<Vec<Weak<RefCell<TessellationCache>>>> = const { RefCell::new(Vec::new()) };
++}
++
++#[derive(Debug)]
++pub(crate) struct SharedTessellationCache(Rc<RefCell<TessellationCache>>);
++
++impl SharedTessellationCache {
++    pub(crate) fn new() -> Self {
++        Self(Rc::new(RefCell::new(TessellationCache::new())))
++    }
++
++    pub(crate) fn find_near_and_touch(&self, target_scale: f32) -> Option<ShapeHandle> {
++        let mut cache = self.0.borrow_mut();
++        let found = cache.find_near_and_touch(target_scale);
++        if found.is_some() {
++            cache.last_used = Instant::now();
++        }
++        found
++    }
++
++    pub(crate) fn insert(&self, scale: f32, handle: ShapeHandle) {
++        let mut cache = self.0.borrow_mut();
++        if cache.len == 0 {
++            CACHES.with_borrow_mut(|caches| caches.push(Rc::downgrade(&self.0)));
++        }
++        cache.last_used = Instant::now();
++        cache.insert(scale, handle);
++        cache.weigh();
++        drop(cache);
++        if CACHED_BYTES.get() > MOST_CACHED_BYTES {
++            Self::release_idle();
++        }
++    }
++
++    fn release_idle() {
++        CACHES.with_borrow_mut(|caches| {
++            let mut idle: Vec<_> = caches
++                .iter()
++                .filter_map(Weak::upgrade)
++                .filter(|cache| cache.borrow().last_used.elapsed() > IDLE)
++                .collect();
++            idle.sort_by_key(|cache| cache.borrow().last_used);
++            for cache in idle {
++                if CACHED_BYTES.get() <= MOST_CACHED_BYTES / 2 {
++                    break;
++                }
++                cache.borrow_mut().clear();
++            }
++            caches.retain(|cache| cache.upgrade().is_some_and(|cache| cache.borrow().len > 0));
++        });
++    }
++}
++
++#[derive(Debug)]
++struct TessellationCache {
+     entries: [Option<(f32, ShapeHandle)>; RETESSELLATION_CACHE_SIZE],
+     len: usize,
++    bytes: u64,
++    last_used: Instant,
++}
++
++impl Drop for TessellationCache {
++    fn drop(&mut self) {
++        let _ = CACHED_BYTES.try_with(|total| total.set(total.get() - self.bytes));
++    }
+ }
+ 
+ /// A cache for tessellated shapes at different scales, using a simple LRU eviction policy.
+@@ -25,18 +94,37 @@ pub(crate) struct TessellationCache {
+ /// This is used to avoid retessellating shapes at similar scales multiple times, which can be expensive.
+ impl TessellationCache {
+     /// Creates a new, empty tessellation cache.
+-    pub(crate) fn new() -> Self {
++    fn new() -> Self {
+         Self {
+             entries: std::array::from_fn(|_| None),
+             len: 0,
++            bytes: 0,
++            last_used: Instant::now(),
+         }
+     }
+ 
++    fn weigh(&mut self) {
++        let bytes = self
++            .entries
++            .iter()
++            .flatten()
++            .map(|(_, handle)| handle.0.byte_size())
++            .sum();
++        CACHED_BYTES.set(CACHED_BYTES.get() + bytes - self.bytes);
++        self.bytes = bytes;
++    }
++
++    fn clear(&mut self) {
++        self.entries = std::array::from_fn(|_| None);
++        self.len = 0;
++        self.weigh();
++    }
++
+     /// Finds the cached shape handle with the closest scale to the target scale.
+     ///
+     /// If the closest scale is NOT within the retessellation threshold,
+     /// then `None` is returned, indicating that the shape should be retessellated at the target scale.
+-    pub(crate) fn find_near_and_touch(&mut self, target_scale: f32) -> Option<ShapeHandle> {
++    fn find_near_and_touch(&mut self, target_scale: f32) -> Option<ShapeHandle> {
+         let mut best_index = None;
+         let mut best_deviation = f32::INFINITY;
+ 
+@@ -67,7 +155,7 @@ impl TessellationCache {
+     ///
+     /// If the cache is full, the least recently used entry will be evicted to make room for the new entry.
+     /// We assume that the caller has already checked that the new entry is not too similar to existing entries.
+-    pub(crate) fn insert(&mut self, scale: f32, handle: ShapeHandle) {
++    fn insert(&mut self, scale: f32, handle: ShapeHandle) {
+         if self.len < RETESSELLATION_CACHE_SIZE {
+             // If the cache is not full, simply add the new entry at the end.
+             self.entries[self.len] = Some((scale, handle));
+@@ -83,11 +171,6 @@ impl TessellationCache {
+         self.entries[self.len - 1] = Some((scale, handle));
+     }
+ 
+-    /// Returns the number of cached entries currently stored in the cache.
+-    pub(crate) fn len(&self) -> usize {
+-        self.len
+-    }
+-
+     /// Moves the entry at the given index to the most recently used position and returns its shape handle.
+     fn touch_entry(&mut self, index: usize) -> ShapeHandle {
+         if index == self.len - 1 {
+diff --git a/render/src/backend.rs b/render/src/backend.rs
+index 0200a467..1ed4ad95 100644
+--- a/render/src/backend.rs
++++ b/render/src/backend.rs
+@@ -632,7 +632,11 @@ pub enum Context3DCommand<'a> {
+ #[derive(Clone, Debug)]
+ pub struct ShapeHandle(pub Arc<dyn ShapeHandleImpl>);
+ 
+-pub trait ShapeHandleImpl: Any + Debug {}
++pub trait ShapeHandleImpl: Any + Debug {
++    fn byte_size(&self) -> u64 {
++        0
++    }
++}
+ 
+ #[derive(Copy, Clone, Debug)]
+ #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+diff --git a/render/wgpu/src/mesh.rs b/render/wgpu/src/mesh.rs
+index f733f23f..adf70737 100644
+--- a/render/wgpu/src/mesh.rs
++++ b/render/wgpu/src/mesh.rs
+@@ -21,7 +21,11 @@ pub struct Mesh {
+     pub index_buffer: wgpu::Buffer,
+ }
+ 
+-impl ShapeHandleImpl for Mesh {}
++impl ShapeHandleImpl for Mesh {
++    fn byte_size(&self) -> u64 {
++        self.vertex_buffer.size() + self.index_buffer.size()
++    }
++}
+ 
+ pub fn as_mesh(handle: &ShapeHandle) -> &Mesh {
+     <dyn Any>::downcast_ref(&*handle.0).expect("Shape handle must be a WGPU ShapeData")
+diff --git a/swf/src/read.rs b/swf/src/read.rs
+index a0834337..56afd8a8 100644
+--- a/swf/src/read.rs
++++ b/swf/src/read.rs
+@@ -1505,6 +1505,7 @@ impl<'a> Reader<'a> {
+         while let Some(record) = Self::read_shape_record(&mut bits, &mut shape_context)? {
+             records.push(record);
+         }
++        records.shrink_to_fit();
+ 
+         Ok(Shape {
+             version,

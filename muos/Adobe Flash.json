@@ -1,0 +1,15 @@
+{
+  "catalogue": "Adobe Flash",
+  "lookup": 0,
+  "default": "feather",
+  "friendly": ["adobeflash", "flash", "swf"],
+  "bios": [],
+  "runtime": "libretro",
+  "libretro": {
+    "feather": {
+      "name": "Feather",
+      "core": "feather_libretro.so",
+      "config": "Feather"
+    }
+  }
+}

@@ -1,0 +1,705 @@
+diff --git a/core/src/avm1/globals/bitmap_data.rs b/core/src/avm1/globals/bitmap_data.rs
+index 70ad5f6f..fe72ce59 100644
+--- a/core/src/avm1/globals/bitmap_data.rs
++++ b/core/src/avm1/globals/bitmap_data.rs
+@@ -124,6 +124,8 @@ fn constructor<'gc>(
+         transparency,
+         fill_color,
+     );
++    let mc = activation.context.gc_context;
++    activation.context.pictures.add(mc, bitmap_data);
+     this.set_native(
+         activation.context.gc_context,
+         NativeObject::BitmapData(bitmap_data),
+@@ -1339,6 +1341,8 @@ fn load_bitmap<'gc>(
+             .map(crate::bitmap::bitmap_data::Color::from)
+             .collect(),
+     );
++    let mc = activation.context.gc_context;
++    activation.context.pictures.add(mc, bitmap_data);
+     Ok(new_bitmap_data(
+         this.get_local_stored(istr!("prototype"), activation),
+         bitmap_data,
+diff --git a/core/src/avm2/globals/flash/display/bitmap_data.rs b/core/src/avm2/globals/flash/display/bitmap_data.rs
+index 6815b736..8dc9a064 100644
+--- a/core/src/avm2/globals/flash/display/bitmap_data.rs
++++ b/core/src/avm2/globals/flash/display/bitmap_data.rs
+@@ -143,6 +143,8 @@ pub fn init<'gc>(
+         )
+     };
+ 
++    let mc = activation.context.gc_context;
++    activation.context.pictures.add(mc, new_bitmap_data);
+     new_bitmap_data.init_object2(activation.gc(), bitmap_data_obj);
+     bitmap_data_obj.init_bitmap_data(activation.gc(), new_bitmap_data);
+ 
+@@ -1217,6 +1219,8 @@ pub fn clone<'gc>(
+     {
+         let new_bitmap_data =
+             bitmap_data.clone_data(activation.context.gc_context, activation.context.renderer);
++        let mc = activation.context.gc_context;
++        activation.context.pictures.add(mc, new_bitmap_data);
+ 
+         let new_bitmap_data_object =
+             BitmapDataObject::from_bitmap_data(activation.context, new_bitmap_data);
+diff --git a/core/src/avm2/globals/flash/display3D/textures/texture.rs b/core/src/avm2/globals/flash/display3D/textures/texture.rs
+index 3e515f5f..3c47e1c5 100644
+--- a/core/src/avm2/globals/flash/display3D/textures/texture.rs
++++ b/core/src/avm2/globals/flash/display3D/textures/texture.rs
+@@ -126,11 +126,13 @@ pub fn upload_from_bitmap_data<'gc>(
+         if let Some(source) = source_obj.as_bitmap_data() {
+             let mip_level = args.get_u32(1);
+             if mip_level == 0 {
++                let synced = source.sync(activation.context.renderer);
+                 texture.context3d().copy_bitmapdata_to_texture(
+-                    &source.sync(activation.context.renderer).borrow(),
++                    &synced.borrow(),
+                     texture.handle(),
+                     0,
+                 );
++                synced.borrow_mut(activation.gc()).release_upload_source();
+             } else {
+                 avm2_stub_method!(
+                     activation,
+diff --git a/core/src/bitmap.rs b/core/src/bitmap.rs
+index be78ffe1..21ed8bd6 100644
+--- a/core/src/bitmap.rs
++++ b/core/src/bitmap.rs
+@@ -1,5 +1,7 @@
+ pub mod bitmap_data;
+ pub mod operations;
++mod pack;
++pub mod pictures;
+ pub mod turbulence;
+ 
+ /// Determine if a particular bitmap data size is valid.
+diff --git a/core/src/bitmap/bitmap_data.rs b/core/src/bitmap/bitmap_data.rs
+index a4e152bd..48c10237 100644
+--- a/core/src/bitmap/bitmap_data.rs
++++ b/core/src/bitmap/bitmap_data.rs
+@@ -1,4 +1,5 @@
+ use crate::avm2::object::BitmapDataObject;
++use crate::bitmap::pack;
+ use crate::context::RenderContext;
+ use crate::display_object::{BoundsMode, DisplayObject, DisplayObjectWeak, TDisplayObject};
+ use bitflags::bitflags;
+@@ -9,9 +10,12 @@ use ruffle_render::bitmap::{
+     Bitmap, BitmapFormat, BitmapHandle, PixelRegion, PixelSnapping, SyncHandle,
+ };
+ use ruffle_wstr::WStr;
+-use std::cell::Ref;
++use std::cell::{Cell, Ref};
+ use std::fmt::Debug;
++use std::num::NonZeroU32;
+ use std::ops::Range;
++use std::sync::Arc;
++use std::thread::{self, JoinHandle};
+ use swf::{Rectangle, Twips};
+ use tracing::instrument;
+ 
+@@ -255,6 +259,10 @@ impl<'gc> BitmapData<'gc> {
+         Self(BitmapRawDataWrapper::dummy(mc))
+     }
+ 
++    pub(super) fn raw(self) -> BitmapRawDataWrapper<'gc> {
++        self.0
++    }
++
+     pub fn clone_data(
+         &self,
+         mc: &Mutation<'gc>,
+@@ -397,6 +405,14 @@ pub struct BitmapRawData<'gc> {
+     #[collect(require_static)]
+     dirty_state: DirtyState,
+ 
++    readbacks: u8,
++
++    #[collect(require_static)]
++    packed: Option<Packed>,
++    unpacked: u8,
++    #[collect(require_static)]
++    used: Cell<bool>,
++
+     /// Holds an egui texture handle, used for rendering this Bitmap in the debug ui.
+     /// This is automatically set to `None` when the texture is updated (either from
+     /// marking the CPU side dirty, or from performing a GPU -> CPU sync).
+@@ -416,19 +432,30 @@ pub enum DirtyState {
+     GpuModified(Box<dyn SyncHandle>, PixelRegion),
+ }
+ 
++enum Packed {
++    Busy(JoinHandle<Vec<u8>>, Arc<Vec<Color>>),
++    Done(Vec<u8>),
++}
++
++pub struct PackState {
++    pub bytes: usize,
++    pub packing: bool,
++    pub idle: bool,
++}
++
+ mod wrapper {
+     use crate::avm2::object::BitmapDataObject;
+     use crate::context::RenderContext;
+     use crate::display_object::DisplayObjectWeak;
+     use gc_arena::barrier::Write;
+-    use gc_arena::lock::GcRefLock;
+-    use gc_arena::{Collect, Gc, Mutation};
++    use gc_arena::lock::{GcRefLock, RefLock};
++    use gc_arena::{Collect, Gc, GcWeak, Mutation};
+     use ruffle_render::backend::RenderBackend;
+     use ruffle_render::bitmap::{BitmapHandle, PixelRegion, PixelSnapping};
+     use ruffle_render::commands::CommandHandler;
+-    use std::cell::Ref;
++    use std::cell::{Cell, Ref};
+ 
+-    use super::{BitmapRawData, DirtyState, copy_pixels_to_bitmapdata};
++    use super::{BitmapRawData, DirtyState, PackState, copy_pixels_to_bitmapdata};
+ 
+     /// A wrapper type that ensures that we always wait for a pending
+     /// GPU -> CPU sync to complete (using `sync_handle`) before accessing
+@@ -462,7 +489,29 @@ mod wrapper {
+     #[collect(no_drop)]
+     pub struct BitmapRawDataWrapper<'gc>(GcRefLock<'gc, BitmapRawData<'gc>>);
+ 
++    #[derive(Copy, Clone, Collect)]
++    #[collect(no_drop)]
++    pub struct BitmapRawDataWeak<'gc>(GcWeak<'gc, RefLock<BitmapRawData<'gc>>>);
++
++    impl<'gc> BitmapRawDataWeak<'gc> {
++        pub fn upgrade(self, mc: &Mutation<'gc>) -> Option<BitmapRawDataWrapper<'gc>> {
++            self.0.upgrade(mc).map(BitmapRawDataWrapper)
++        }
++    }
++
+     impl<'gc> BitmapRawDataWrapper<'gc> {
++        pub fn downgrade(self) -> BitmapRawDataWeak<'gc> {
++            BitmapRawDataWeak(Gc::downgrade(self.0))
++        }
++
++        pub fn pack_state(self, mc: &Mutation<'gc>) -> PackState {
++            self.0.borrow_mut(mc).pack_state()
++        }
++
++        pub fn start_packing(self, mc: &Mutation<'gc>) {
++            self.0.borrow_mut(mc).start_packing();
++        }
++
+         pub fn new(data: GcRefLock<'gc, BitmapRawData<'gc>>) -> Self {
+             BitmapRawDataWrapper(data)
+         }
+@@ -484,6 +533,10 @@ mod wrapper {
+                     avm2_object: None,
+                     display_objects: vec![],
+                     dirty_state: DirtyState::Clean,
++                    readbacks: 0,
++                    packed: None,
++                    unpacked: 0,
++                    used: Cell::new(true),
+                     #[cfg(feature = "egui")]
+                     egui_texture: Default::default(),
+                 }
+@@ -498,6 +551,9 @@ mod wrapper {
+             // with no GPU texture
+             let data = self.sync(renderer).borrow();
+             BitmapRawData {
++                packed: None,
++                unpacked: 0,
++                used: Cell::new(true),
+                 pixels: data.pixels.clone(),
+                 width: data.width,
+                 height: data.height,
+@@ -508,6 +564,7 @@ mod wrapper {
+                 display_objects: vec![],
+                 // We have no GPU texture, so there's no need to mark as dirty
+                 dirty_state: DirtyState::Clean,
++                readbacks: 0,
+                 #[cfg(feature = "egui")]
+                 egui_texture: Default::default(),
+             }
+@@ -523,6 +580,7 @@ mod wrapper {
+             let mut write = unsafe { Write::assume(Gc::as_ref(self.0)) }
+                 .unlock()
+                 .borrow_mut();
++            write.unpack();
+             match std::mem::replace(&mut write.dirty_state, DirtyState::Clean) {
+                 DirtyState::GpuModified(sync_handle, bounds) => {
+                     renderer
+@@ -534,6 +592,7 @@ mod wrapper {
+                         )
+                         .expect("Failed to sync BitmapData");
+                     write.dirty_state = DirtyState::Clean;
++                    write.release_after_readback();
+                     #[cfg(feature = "egui")]
+                     write.egui_texture.borrow_mut().take();
+                 }
+@@ -567,6 +626,7 @@ mod wrapper {
+             mc: &Mutation<'gc>,
+         ) -> (GcRefLock<'gc, BitmapRawData<'gc>>, Option<PixelRegion>) {
+             let mut write = self.0.borrow_mut(mc);
++            write.unpack();
+             let dirty_rect = match write.dirty_state {
+                 DirtyState::GpuModified(_, rect) => {
+                     write.dirty_state = DirtyState::Clean;
+@@ -593,10 +653,12 @@ mod wrapper {
+             } else {
+                 false
+             };
+-            if needs_update {
++            if needs_update || self.0.borrow().packed.is_some() {
+                 self.sync(renderer);
+             }
+-            self.0.borrow()
++            let read = self.0.borrow();
++            read.used.set(true);
++            read
+         }
+ 
+         // These methods do not require a sync to complete, as they do not depend on the
+@@ -713,7 +775,7 @@ mod wrapper {
+     }
+ }
+ 
+-pub use wrapper::BitmapRawDataWrapper;
++pub use wrapper::{BitmapRawDataWeak, BitmapRawDataWrapper};
+ 
+ impl std::fmt::Debug for BitmapRawData<'_> {
+     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+@@ -728,13 +790,20 @@ impl std::fmt::Debug for BitmapRawData<'_> {
+     }
+ }
+ 
++pub const LARGE: usize = 256 * 256;
++
+ impl<'gc> BitmapRawData<'gc> {
+     pub fn new(width: u32, height: u32, transparency: bool, fill_color: u32) -> Self {
++        let pixels = vec![
++            Color::bgra_u32(fill_color).to_premultiplied_alpha(transparency);
++            width as usize * height as usize
++        ];
+         Self {
+-            pixels: vec![
+-                Color::bgra_u32(fill_color).to_premultiplied_alpha(transparency);
+-                width as usize * height as usize
+-            ],
++            packed: None,
++            unpacked: 0,
++            used: Cell::new(true),
++            readbacks: 0,
++            pixels,
+             width,
+             height,
+             transparency,
+@@ -755,6 +824,10 @@ impl<'gc> BitmapRawData<'gc> {
+         pixels: Vec<Color>,
+     ) -> Self {
+         Self {
++            packed: None,
++            unpacked: 0,
++            used: Cell::new(true),
++            readbacks: 0,
+             pixels,
+             width,
+             height,
+@@ -769,6 +842,68 @@ impl<'gc> BitmapRawData<'gc> {
+         }
+     }
+ 
++    /// Once synchronized, the CPU pixels can recreate this texture on demand.
++    pub fn release_upload_source(&mut self) {
++        if matches!(self.dirty_state, DirtyState::Clean) && self.display_objects.is_empty() {
++            self.bitmap_handle = None;
++        }
++    }
++
++    fn pack_state(&mut self) -> PackState {
++        const MOST_UNPACKED: u8 = 2;
++        match self.packed.take() {
++            Some(Packed::Busy(work, _)) if work.is_finished() => {
++                self.packed = work.join().ok().map(Packed::Done);
++            }
++            packed => self.packed = packed,
++        }
++        let used = self.used.replace(false);
++        PackState {
++            bytes: self.pixels.len() * size_of::<Color>(),
++            packing: matches!(self.packed, Some(Packed::Busy(..))),
++            idle: !used
++                && self.packed.is_none()
++                && self.unpacked < MOST_UNPACKED
++                && matches!(self.dirty_state, DirtyState::Clean),
++        }
++    }
++
++    fn start_packing(&mut self) {
++        let pixels = Arc::new(std::mem::take(&mut self.pixels));
++        let source = pixels.clone();
++        let work = move || pack::pack(bytemuck::cast_slice(&source));
++        match thread::Builder::new().name("Pictures".into()).spawn(work) {
++            Ok(work) => self.packed = Some(Packed::Busy(work, pixels)),
++            Err(_) => self.pixels = Arc::unwrap_or_clone(pixels),
++        }
++    }
++
++    fn unpack(&mut self) {
++        self.used.set(true);
++        let pixels = match self.packed.take() {
++            None => return,
++            Some(Packed::Busy(_, pixels)) => {
++                Arc::try_unwrap(pixels).unwrap_or_else(|pixels| (*pixels).clone())
++            }
++            Some(Packed::Done(packed)) => {
++                self.unpacked += 1;
++                pack::unpack(&packed, self.width as usize * self.height as usize)
++                    .into_iter()
++                    .map(|[r, g, b, a]| Color { r, g, b, a })
++                    .collect()
++            }
++        };
++        self.pixels = pixels;
++    }
++
++    fn release_after_readback(&mut self) {
++        const FIRST_READBACKS: u8 = 2;
++        if self.pixels.len() >= LARGE && self.readbacks < FIRST_READBACKS {
++            self.readbacks += 1;
++            self.release_upload_source();
++        }
++    }
++
+     pub fn disposed(&self) -> bool {
+         self.disposed
+     }
+@@ -777,6 +912,7 @@ impl<'gc> BitmapRawData<'gc> {
+         self.width = 0;
+         self.height = 0;
+         self.pixels = Vec::new(); // free the CPU pixel buffer
++        self.packed = None;
+         self.bitmap_handle = None;
+         // There's no longer a handle to update
+         self.dirty_state = DirtyState::Clean;
+@@ -791,13 +927,21 @@ impl<'gc> BitmapRawData<'gc> {
+             return Ok(handle.clone());
+         }
+ 
+-        let bitmap = Bitmap::new(
+-            self.width(),
+-            self.height(),
+-            BitmapFormat::Rgba,
+-            self.pixels_rgba(),
+-        );
+-        let bitmap_handle = renderer.register_bitmap(bitmap);
++        self.unpack();
++        let blank = self.pixels.iter().all(|pixel| *pixel == Color::default());
++        let empty = match (NonZeroU32::new(self.width()), NonZeroU32::new(self.height())) {
++            (Some(width), Some(height)) if blank => renderer.create_empty_texture(width, height).ok(),
++            _ => None,
++        };
++        let bitmap_handle = match empty {
++            Some(handle) => Ok(handle),
++            None => renderer.register_bitmap(Bitmap::new(
++                self.width(),
++                self.height(),
++                BitmapFormat::Rgba,
++                self.pixels_rgba(),
++            )),
++        };
+         if let Ok(ref handle) = bitmap_handle {
+             self.dirty_state = DirtyState::Clean;
+             self.bitmap_handle = Some(handle.clone());
+diff --git a/core/src/bitmap/pack.rs b/core/src/bitmap/pack.rs
+new file mode 100644
+index 00000000..ca33e1ea
+--- /dev/null
++++ b/core/src/bitmap/pack.rs
+@@ -0,0 +1,141 @@
++const INDEX: u8 = 0x00;
++const DIFF: u8 = 0x40;
++const LUMA: u8 = 0x80;
++const RUN: u8 = 0xc0;
++const RGB: u8 = 0xfe;
++const RGBA: u8 = 0xff;
++const LONGEST_RUN: u8 = 62;
++
++fn slot([r, g, b, a]: [u8; 4]) -> usize {
++    (usize::from(r) * 3 + usize::from(g) * 5 + usize::from(b) * 7 + usize::from(a) * 11) % 64
++}
++
++pub fn pack(pixels: &[[u8; 4]]) -> Vec<u8> {
++    let mut out = Vec::with_capacity(pixels.len());
++    let mut seen = [[0; 4]; 64];
++    let mut last = [0, 0, 0, 255];
++    let mut run = 0;
++    for &pixel in pixels {
++        if pixel == last {
++            run += 1;
++            if run == LONGEST_RUN {
++                out.push(RUN | (run - 1));
++                run = 0;
++            }
++            continue;
++        }
++        if run > 0 {
++            out.push(RUN | (run - 1));
++            run = 0;
++        }
++        let slot = slot(pixel);
++        let [r, g, b, a] = pixel;
++        if seen[slot] == pixel {
++            out.push(INDEX | slot as u8);
++        } else if a == last[3] {
++            let dr = r.wrapping_sub(last[0]);
++            let dg = g.wrapping_sub(last[1]);
++            let db = b.wrapping_sub(last[2]);
++            let (sr, sg, sb) = (
++                dr.wrapping_add(2),
++                dg.wrapping_add(2),
++                db.wrapping_add(2),
++            );
++            let green = dg.wrapping_add(32);
++            let red = dr.wrapping_sub(dg).wrapping_add(8);
++            let blue = db.wrapping_sub(dg).wrapping_add(8);
++            if (sr | sg | sb) < 4 {
++                out.push(DIFF | sr << 4 | sg << 2 | sb);
++            } else if green < 64 && (red | blue) < 16 {
++                out.extend([LUMA | green, red << 4 | blue]);
++            } else {
++                out.extend([RGB, r, g, b]);
++            }
++        } else {
++            out.extend([RGBA, r, g, b, a]);
++        }
++        seen[slot] = pixel;
++        last = pixel;
++    }
++    if run > 0 {
++        out.push(RUN | (run - 1));
++    }
++    out.shrink_to_fit();
++    out
++}
++
++pub fn unpack(packed: &[u8], count: usize) -> Vec<[u8; 4]> {
++    let mut out = Vec::with_capacity(count);
++    let mut seen = [[0; 4]; 64];
++    let mut last = [0, 0, 0, 255];
++    let mut bytes = packed.iter().copied();
++    let mut next = || bytes.next().unwrap_or(0);
++    while out.len() < count {
++        let op = next();
++        match op {
++            RGB => last = [next(), next(), next(), last[3]],
++            RGBA => last = [next(), next(), next(), next()],
++            _ => match op & 0xc0 {
++                INDEX => last = seen[usize::from(op)],
++                DIFF => {
++                    last[0] = last[0].wrapping_add((op >> 4 & 3).wrapping_sub(2));
++                    last[1] = last[1].wrapping_add((op >> 2 & 3).wrapping_sub(2));
++                    last[2] = last[2].wrapping_add((op & 3).wrapping_sub(2));
++                }
++                LUMA => {
++                    let green = (op & 63).wrapping_sub(32);
++                    let rest = next();
++                    last[0] = last[0].wrapping_add(green.wrapping_add((rest >> 4).wrapping_sub(8)));
++                    last[1] = last[1].wrapping_add(green);
++                    last[2] = last[2].wrapping_add(green.wrapping_add((rest & 15).wrapping_sub(8)));
++                }
++                _ => {
++                    let run = usize::from(op & 63) + 1;
++                    out.extend(std::iter::repeat_n(last, run.min(count - out.len())));
++                    continue;
++                }
++            },
++        }
++        seen[slot(last)] = last;
++        out.push(last);
++    }
++    out
++}
++
++#[cfg(test)]
++mod tests {
++    use super::{pack, unpack};
++
++    #[test]
++    fn unpacks_what_it_packed() {
++        let mut seed = 1u32;
++        let mut random = move || {
++            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
++            seed >> 16
++        };
++        for style in 0..6 {
++            for count in [0, 1, 61, 62, 63, 64, 1000, 65536] {
++                let mut last = [0, 0, 0, 255];
++                let pixels: Vec<[u8; 4]> = (0..count)
++                    .map(|_| {
++                        let mut near = |v: u8, by: u32| {
++                            v.wrapping_add((random() % (2 * by + 1)) as u8)
++                                .wrapping_sub(by as u8)
++                        };
++                        let [r, g, b, a] = last;
++                        last = match style {
++                            0 => [0; 4],
++                            1 => [near(r, 2), near(g, 2), near(b, 2), a],
++                            2 => [near(r, 20), near(g, 20), near(b, 20), a],
++                            3 => [near(r, 127), near(g, 127), near(b, 127), near(a, 127)],
++                            4 => [near(0, 1), 0, 0, near(0, 1)],
++                            _ => [near(r, 1), g, b, near(255, 1)],
++                        };
++                        last
++                    })
++                    .collect();
++                assert_eq!(unpack(&pack(&pixels), pixels.len()), pixels);
++            }
++        }
++    }
++}
+diff --git a/core/src/bitmap/pictures.rs b/core/src/bitmap/pictures.rs
+new file mode 100644
+index 00000000..d23aa896
+--- /dev/null
++++ b/core/src/bitmap/pictures.rs
+@@ -0,0 +1,46 @@
++use super::bitmap_data::{BitmapData, BitmapRawDataWeak, LARGE};
++use gc_arena::{Collect, Mutation};
++
++const MOST_UNPACKED_BYTES: usize = 32 << 20;
++const MOST_AT_ONCE: usize = 2;
++
++#[derive(Collect, Default)]
++#[collect(no_drop)]
++pub struct Pictures<'gc>(Vec<BitmapRawDataWeak<'gc>>);
++
++impl<'gc> Pictures<'gc> {
++    pub fn add(&mut self, mc: &Mutation<'gc>, picture: BitmapData<'gc>) {
++        let picture = picture.raw();
++        if picture.width() as usize * picture.height() as usize >= LARGE {
++            self.tidy(mc);
++            self.0.push(picture.downgrade());
++        }
++    }
++
++    pub fn tidy(&mut self, mc: &Mutation<'gc>) {
++        let mut unpacked = 0;
++        let mut packing = 0;
++        let mut idle = Vec::new();
++        self.0.retain(|picture| {
++            let Some(picture) = picture.upgrade(mc).filter(|picture| !picture.disposed()) else {
++                return false;
++            };
++            let state = picture.pack_state(mc);
++            unpacked += state.bytes;
++            packing += usize::from(state.packing);
++            if state.idle {
++                idle.push((state.bytes, picture));
++            }
++            true
++        });
++        idle.sort_by_key(|(bytes, _)| *bytes);
++        while unpacked > MOST_UNPACKED_BYTES && packing < MOST_AT_ONCE {
++            let Some((bytes, picture)) = idle.pop() else {
++                break;
++            };
++            picture.start_packing(mc);
++            unpacked -= bytes;
++            packing += 1;
++        }
++    }
++}
+diff --git a/core/src/context.rs b/core/src/context.rs
+index 7c36d00a..214431bc 100644
+--- a/core/src/context.rs
++++ b/core/src/context.rs
+@@ -16,6 +16,7 @@ use crate::backend::{
+     storage::StorageBackend,
+     ui::UiBackend,
+ };
++use crate::bitmap::pictures::Pictures;
+ use crate::context_menu::ContextMenuState;
+ use crate::display_object::{EditText, MovieClip, SoundTransform, Stage};
+ use crate::events::PlayerNotification;
+@@ -227,6 +228,8 @@ pub struct UpdateContext<'gc> {
+ 
+     pub orphan_manager: &'gc mut OrphanManager<'gc>,
+ 
++    pub pictures: &'gc mut Pictures<'gc>,
++
+     /// Dynamic root for allowing handles to GC objects to exist outside of the GC.
+     pub dynamic_root: gc_arena::DynamicRootSet<'gc>,
+ 
+diff --git a/core/src/player.rs b/core/src/player.rs
+index 2d58d056..170e74e1 100644
+--- a/core/src/player.rs
++++ b/core/src/player.rs
+@@ -21,6 +21,7 @@ use crate::backend::{
+     storage::StorageBackend,
+     ui::{MouseCursor, UiBackend},
+ };
++use crate::bitmap::pictures::Pictures;
+ use crate::compatibility_rules::CompatibilityRules;
+ use crate::compatibility_rules::UrlRewriteStage;
+ use crate::config::Letterbox;
+@@ -225,6 +226,8 @@ struct GcRootData<'gc> {
+ 
+     orphan_manager: OrphanManager<'gc>,
+ 
++    pictures: Pictures<'gc>,
++
+     /// Dynamic root for allowing handles to GC objects to exist outside of the GC.
+     dynamic_root: DynamicRootSet<'gc>,
+ 
+@@ -267,6 +270,7 @@ impl<'gc> GcRootData<'gc> {
+         &mut NetConnections<'gc>,
+         &mut LocalConnections<'gc>,
+         &mut OrphanManager<'gc>,
++        &mut Pictures<'gc>,
+         &mut Vec<PostFrameCallback<'gc>>,
+         &mut MouseData<'gc>,
+         DynamicRootSet<'gc>,
+@@ -292,6 +296,7 @@ impl<'gc> GcRootData<'gc> {
+             &mut self.net_connections,
+             &mut self.local_connections,
+             &mut self.orphan_manager,
++            &mut self.pictures,
+             &mut self.post_frame_callbacks,
+             &mut self.mouse_data,
+             self.dynamic_root,
+@@ -2307,6 +2312,7 @@ impl Player {
+                 net_connections,
+                 local_connections,
+                 orphan_manager,
++                pictures,
+                 post_frame_callbacks,
+                 mouse_data,
+                 dynamic_root,
+@@ -2365,6 +2371,7 @@ impl Player {
+                 net_connections,
+                 local_connections,
+                 orphan_manager,
++                pictures,
+                 dynamic_root,
+                 post_frame_callbacks,
+                 notification_sender: this.notification_sender.as_ref(),
+@@ -2440,6 +2447,14 @@ impl Player {
+         rval
+     }
+ 
++    pub fn tidy_pictures(&mut self) {
++        self.mutate_with_update_context(|context| context.pictures.tidy(context.gc_context));
++    }
++
++    pub fn collect_garbage(&mut self) {
++        self.gc_arena.borrow_mut().finish_cycle();
++    }
++
+     pub fn flush_shared_objects(&mut self) {
+         self.update(|context| {
+             if let Some(mut avm1_activation) =
+@@ -3008,6 +3023,7 @@ impl PlayerBuilder {
+             net_connections: NetConnections::default(),
+             local_connections: LocalConnections::empty(),
+             orphan_manager: OrphanManager::default(),
++            pictures: Pictures::default(),
+             dynamic_root: DynamicRootSet::new(gc_context),
+             post_frame_callbacks: Vec::new(),
+         };

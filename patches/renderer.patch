@@ -1,0 +1,1045 @@
+diff --git a/render/wgpu/Cargo.toml b/render/wgpu/Cargo.toml
+index 6615fc36..73b29824 100644
+--- a/render/wgpu/Cargo.toml
++++ b/render/wgpu/Cargo.toml
+@@ -30,6 +30,9 @@ smallvec = { workspace = true }
+ wgpu-profiler = { workspace = true }
+ 
+ # desktop
++[target.'cfg(not(target_family = "wasm"))'.dependencies.glow]
++version = "0.17"
++
+ [target.'cfg(not(target_family = "wasm"))'.dependencies.futures]
+ workspace = true
+ 
+diff --git a/render/wgpu/src/backend.rs b/render/wgpu/src/backend.rs
+index 3af1ba1b..61d3e6e1 100644
+--- a/render/wgpu/src/backend.rs
++++ b/render/wgpu/src/backend.rs
+@@ -8,7 +8,7 @@ use crate::pixel_bender::{ShaderMode, run_pixelbender_shader_impl};
+ use crate::surface::{LayerRef, Surface};
+ use crate::target::{MaybeOwnedBuffer, TextureTarget};
+ use crate::target::{RenderTargetFrame, TextureBufferInfo};
+-use crate::utils::{BufferDimensions, run_copy_pipeline};
++use crate::utils::{BufferDimensions, run_copy_pipeline, write_texture_in_strips};
+ use crate::{
+     Descriptors, Error, QueueSyncHandle, RenderTarget, SwapChainTarget, Texture, as_texture,
+     format_list, get_backend_names,
+@@ -79,6 +79,9 @@ pub struct WgpuRenderBackend<T: RenderTarget> {
+     viewport_scale_factor: f64,
+     texture_pool: TexturePool,
+     offscreen_texture_pool: TexturePool,
++    last_offscreen_extent: Option<wgpu::Extent3d>,
++    pending_upload_bytes: u64,
++    last_upload: Option<SubmissionIndex>,
+     pub(crate) offscreen_buffer_pool: Arc<BufferPool<wgpu::Buffer, BufferDimensions>>,
+     dynamic_transforms: DynamicTransforms,
+     active_frame: ActiveFrame,
+@@ -276,6 +279,9 @@ impl<T: RenderTarget> WgpuRenderBackend<T> {
+             viewport_scale_factor: 1.0,
+             texture_pool: TexturePool::new(),
+             offscreen_texture_pool: TexturePool::new(),
++            last_offscreen_extent: None,
++            pending_upload_bytes: 0,
++            last_upload: None,
+             offscreen_buffer_pool: Arc::new(offscreen_buffer_pool),
+             dynamic_transforms: transforms,
+             active_frame,
+@@ -283,6 +289,21 @@ impl<T: RenderTarget> WgpuRenderBackend<T> {
+         })
+     }
+ 
++    fn count_upload(&mut self, bytes: u64) {
++        const MOST_PENDING: u64 = 4 << 20;
++        self.pending_upload_bytes += bytes;
++        if self.pending_upload_bytes >= MOST_PENDING {
++            self.pending_upload_bytes = 0;
++            let submission = self.active_frame.submit_direct(&self.descriptors);
++            if let Some(submission_index) = self.last_upload.replace(submission) {
++                let _ = self.descriptors.device.poll(wgpu::PollType::Wait {
++                    submission_index: Some(submission_index),
++                    timeout: None,
++                });
++            }
++        }
++    }
++
+     fn register_shape_internal(
+         &mut self,
+         shape: DistilledShape,
+@@ -344,6 +365,8 @@ impl<T: RenderTarget> WgpuRenderBackend<T> {
+             .map(|d| d.finish(&self.descriptors, &uniform_buffer, &gradients))
+             .collect();
+ 
++        self.count_upload(vertex_buffer.size() + index_buffer.size() + uniform_buffer.size());
++
+         Mesh {
+             draws,
+             vertex_buffer,
+@@ -666,7 +689,9 @@ impl<T: RenderTarget + 'static> RenderBackend for WgpuRenderBackend<T> {
+ 
+         self.active_frame
+             .submit_for_target(&self.descriptors, &self.target, frame_output);
+-        self.offscreen_texture_pool = TexturePool::new();
++        self.offscreen_texture_pool.end_frame();
++        self.texture_pool.end_frame();
++        self.pending_upload_bytes = 0;
+         self.profiler
+             .end_frame()
+             .expect("Frame should end successfully");
+@@ -704,20 +729,15 @@ impl<T: RenderTarget + 'static> RenderBackend for WgpuRenderBackend<T> {
+                     | wgpu::TextureUsages::COPY_SRC,
+             });
+ 
+-        self.descriptors.queue.write_texture(
+-            wgpu::TexelCopyTextureInfo {
+-                texture: &texture,
+-                mip_level: 0,
+-                origin: Default::default(),
+-                aspect: wgpu::TextureAspect::All,
+-            },
++        let descriptors = self.descriptors.clone();
++        write_texture_in_strips(
++            &descriptors.queue,
++            &texture,
++            Default::default(),
+             bitmap.data(),
+-            wgpu::TexelCopyBufferLayout {
+-                offset: 0,
+-                bytes_per_row: Some(4 * extent.width),
+-                rows_per_image: None,
+-            },
++            4 * extent.width,
+             extent,
++            |bytes| self.count_upload(bytes),
+         );
+ 
+         let handle = BitmapHandle(Arc::new(Texture {
+@@ -761,25 +781,20 @@ impl<T: RenderTarget + 'static> RenderBackend for WgpuRenderBackend<T> {
+         };
+ 
+         self.active_frame.submit_direct(&self.descriptors);
+-        self.descriptors.queue.write_texture(
+-            wgpu::TexelCopyTextureInfo {
+-                texture: &texture.texture,
+-                mip_level: 0,
+-                origin: wgpu::Origin3d {
+-                    x: region.x_min,
+-                    y: region.y_min,
+-                    z: 0,
+-                },
+-                aspect: wgpu::TextureAspect::All,
+-            },
+-            &bitmap.data()[(region.y_min * texture.texture.width() * 4) as usize
+-                ..(region.y_max * texture.texture.width() * 4) as usize],
+-            wgpu::TexelCopyBufferLayout {
+-                offset: (region.x_min * 4) as wgpu::BufferAddress,
+-                bytes_per_row: Some(4 * texture.texture.width()),
+-                rows_per_image: None,
++        let descriptors = self.descriptors.clone();
++        let width = texture.texture.width();
++        write_texture_in_strips(
++            &descriptors.queue,
++            &texture.texture,
++            wgpu::Origin3d {
++                x: region.x_min,
++                y: region.y_min,
++                z: 0,
+             },
++            &bitmap.data()[((region.y_min * width + region.x_min) * 4) as usize..],
++            4 * width,
+             extent,
++            |bytes| self.count_upload(bytes),
+         );
+ 
+         Ok(())
+@@ -801,6 +816,13 @@ impl<T: RenderTarget + 'static> RenderBackend for WgpuRenderBackend<T> {
+             depth_or_array_layers: 1,
+         };
+ 
++        // An asset-loading script can draw hundreds of different sized bitmaps before
++        // the next stage frame. Recycle scratch textures for consecutive equal sizes
++        // without pinning one set of render targets for every previous size.
++        if self.last_offscreen_extent != Some(extent) {
++            self.offscreen_texture_pool.trim(16 << 20);
++            self.last_offscreen_extent = Some(extent);
++        }
+         let mut target = TextureTarget {
+             size: extent,
+             texture: texture.texture.clone(),
+diff --git a/render/wgpu/src/buffer_pool.rs b/render/wgpu/src/buffer_pool.rs
+index 7d36ac70..724e9e96 100644
+--- a/render/wgpu/src/buffer_pool.rs
++++ b/render/wgpu/src/buffer_pool.rs
+@@ -1,6 +1,6 @@
+ use crate::descriptors::Descriptors;
+ use crate::globals::Globals;
+-use fnv::FnvHashMap;
++use fnv::{FnvHashMap, FnvHashSet};
+ use std::fmt::{Debug, Formatter};
+ use std::ops::Deref;
+ use std::sync::{Arc, Mutex, Weak};
+@@ -12,6 +12,7 @@ type Constructor<Type, Description> = Box<dyn Fn(&Descriptors, &Description) ->
+ pub struct TexturePool {
+     pools: FnvHashMap<TextureKey, BufferPool<(wgpu::Texture, wgpu::TextureView), AlwaysCompatible>>,
+     globals_cache: FnvHashMap<GlobalsKey, Arc<Globals>>,
++    used: FnvHashSet<TextureKey>,
+ }
+ 
+ impl TexturePool {
+@@ -19,6 +20,29 @@ impl TexturePool {
+         Default::default()
+     }
+ 
++    pub fn trim(&mut self, limit: u64) {
++        let idle: u64 = self
++            .pools
++            .iter()
++            .map(|(key, pool)| {
++                let texels = u64::from(key.size.width) * u64::from(key.size.height);
++                texels * 4 * u64::from(key.sample_count) * pool.idle() as u64
++            })
++            .sum();
++        if idle > limit {
++            self.pools.clear();
++            self.globals_cache.clear();
++        }
++    }
++
++    pub fn end_frame(&mut self) {
++        let used = std::mem::take(&mut self.used);
++        self.pools.retain(|key, _| used.contains(key));
++        if self.pools.is_empty() {
++            self.globals_cache.clear();
++        }
++    }
++
+     pub fn get_texture(
+         &mut self,
+         descriptors: &Descriptors,
+@@ -33,6 +57,7 @@ impl TexturePool {
+             format,
+             sample_count,
+         };
++        self.used.insert(key);
+         let pool = self.pools.entry(key).or_insert_with(|| {
+             let label = if cfg!(feature = "render_debug_labels") {
+                 use std::sync::atomic::{AtomicU32, Ordering};
+@@ -139,6 +164,13 @@ impl<Type, Description: BufferDescription> BufferPool<Type, Description> {
+         }
+     }
+ 
++    fn idle(&self) -> usize {
++        self.available
++            .lock()
++            .expect("Should not be able to lock recursively")
++            .len()
++    }
++
+     pub fn take(
+         &self,
+         descriptors: &Descriptors,
+diff --git a/render/wgpu/src/context3d/current_pipeline.rs b/render/wgpu/src/context3d/current_pipeline.rs
+index 60c32fc4..ee37ca86 100644
+--- a/render/wgpu/src/context3d/current_pipeline.rs
++++ b/render/wgpu/src/context3d/current_pipeline.rs
+@@ -57,7 +57,7 @@ use std::rc::Rc;
+ 
+ use crate::bitmaps::WgpuSamplerConfig;
+ use crate::context3d::VertexBufferWrapper;
+-use crate::context3d::shader_pair::{ShaderCompileData, ShaderTextureInfo};
++use crate::context3d::shader_pair::{PipelineKey, ShaderCompileData, ShaderTextureInfo};
+ use crate::descriptors::Descriptors;
+ 
+ use super::{MAX_VERTEX_ATTRIBUTES, ShaderPairAgal, VertexAttributeInfo};
+@@ -399,7 +399,7 @@ impl CurrentPipeline {
+             }
+         }
+ 
+-        let compiled_shaders = self.shaders.as_ref().expect("Missing shaders!").compile(
++        let mut compiled_shaders = self.shaders.as_ref().expect("Missing shaders!").compile(
+             descriptors,
+             ShaderCompileData {
+                 vertex_attributes: agal_attributes,
+@@ -407,16 +407,6 @@ impl CurrentPipeline {
+             },
+         );
+ 
+-        let pipeline_layout_label = create_debug_label!("Pipeline layout");
+-        let pipeline_layout =
+-            descriptors
+-                .device
+-                .create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+-                    label: pipeline_layout_label.as_deref(),
+-                    bind_group_layouts: &[Some(&compiled_shaders.bind_group_layout)],
+-                    immediate_size: 0,
+-                });
+-
+         let bind_group = descriptors
+             .device
+             .create_bind_group(&wgpu::BindGroupDescriptor {
+@@ -522,8 +512,8 @@ impl CurrentPipeline {
+             None
+         };
+ 
+-        let wgpu_vertex_buffers = index_per_buffer
+-            .iter()
++        let vertex_buffers: Vec<_> = index_per_buffer
++            .into_iter()
+             .map(|data| {
+                 // This value is set when Context3D.createVertexBuffer is called.
+                 // We may not all of the data associated with a single vertex
+@@ -536,15 +526,47 @@ impl CurrentPipeline {
+                     panic!("Total size of bound vertex attributes {:?} exceeds data_bytes_per_vertex {:?}", data.total_size,
+                     data_bytes_per_vertex);
+                 }
++                (data_bytes_per_vertex, data.attrs)
++            })
++            .collect();
++
++        let key = PipelineKey {
++            vertex_buffers,
++            cull_mode,
++            depth_stencil,
++            target_format: self.target_format,
++            blend: wgpu::BlendState {
++                color: self.color_component,
++                alpha: self.alpha_component,
++            },
++            write_mask: self.color_mask,
++            sample_count: self.sample_count,
++        };
++        if let Some(pipeline) = compiled_shaders.pipelines.get(&key) {
++            return Some((pipeline.clone(), bind_group));
++        }
+ 
+-                let attrs = &data.attrs;
++        let pipeline_layout_label = create_debug_label!("Pipeline layout");
++        let pipeline_layout =
++            descriptors
++                .device
++                .create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
++                    label: pipeline_layout_label.as_deref(),
++                    bind_group_layouts: &[Some(&compiled_shaders.bind_group_layout)],
++                    immediate_size: 0,
++                });
++
++        let wgpu_vertex_buffers: Vec<_> = key
++            .vertex_buffers
++            .iter()
++            .map(|(array_stride, attributes)| {
+                 Some(wgpu::VertexBufferLayout {
+-                    array_stride: data_bytes_per_vertex,
++                    array_stride: *array_stride,
+                     step_mode: wgpu::VertexStepMode::Vertex,
+-                    attributes: attrs,
++                    attributes,
+                 })
+             })
+-            .collect::<Vec<_>>();
++            .collect();
+ 
+         let compiled = descriptors
+             .device
+@@ -561,12 +583,9 @@ impl CurrentPipeline {
+                     module: &compiled_shaders.fragment_module,
+                     entry_point: Some(naga_agal::SHADER_ENTRY_POINT),
+                     targets: &[Some(ColorTargetState {
+-                        format: self.target_format,
+-                        blend: Some(wgpu::BlendState {
+-                            color: self.color_component,
+-                            alpha: self.alpha_component,
+-                        }),
+-                        write_mask: self.color_mask,
++                        format: key.target_format,
++                        blend: Some(key.blend),
++                        write_mask: key.write_mask,
+                     })],
+                     compilation_options: Default::default(),
+                 }),
+@@ -574,18 +593,19 @@ impl CurrentPipeline {
+                     // Stage3d appears to use clockwise winding:
+                     // https://stackoverflow.com/questions/8677498/stage3d-culling-confusion
+                     front_face: FrontFace::Cw,
+-                    cull_mode,
++                    cull_mode: key.cull_mode,
+                     ..Default::default()
+                 },
+-                depth_stencil,
++                depth_stencil: key.depth_stencil.clone(),
+                 multisample: wgpu::MultisampleState {
+-                    count: self.sample_count,
++                    count: key.sample_count,
+                     mask: !0,
+                     alpha_to_coverage_enabled: false,
+                 },
+                 multiview_mask: None,
+                 cache: None,
+             });
++        compiled_shaders.pipelines.put(key, compiled.clone());
+         Some((compiled, bind_group))
+     }
+ 
+diff --git a/render/wgpu/src/context3d/mod.rs b/render/wgpu/src/context3d/mod.rs
+index 588b6c64..a1784b48 100644
+--- a/render/wgpu/src/context3d/mod.rs
++++ b/render/wgpu/src/context3d/mod.rs
+@@ -11,7 +11,7 @@ use swf::{Rectangle, Twips};
+ 
+ use wgpu::util::StagingBelt;
+ use wgpu::{
+-    BindGroup, BufferDescriptor, BufferUsages, COPY_BUFFER_ALIGNMENT, COPY_BYTES_PER_ROW_ALIGNMENT,
++    BindGroup, BufferDescriptor, BufferUsages, COPY_BUFFER_ALIGNMENT,
+     TextureDescriptor, TextureDimension, TextureFormat, TextureUsages, TextureView,
+     TextureViewDescriptor,
+ };
+@@ -20,7 +20,7 @@ use wgpu::{CommandEncoder, Extent3d, RenderPass};
+ use crate::Texture;
+ use crate::context3d::current_pipeline::{AGAL_FLOATS_PER_REGISTER, BoundTextureData, IntoWgpu};
+ use crate::descriptors::Descriptors;
+-use crate::utils::supported_sample_count;
++use crate::utils::{supported_sample_count, write_texture_in_strips};
+ 
+ use std::num::NonZeroU64;
+ use std::rc::Rc;
+@@ -73,6 +73,7 @@ pub struct WgpuContext3D {
+     vertex_attributes: [Option<VertexAttributeInfo>; MAX_VERTEX_ATTRIBUTES],
+ 
+     buffer_command_encoder: CommandEncoder,
++    pending_texture_bytes: u64,
+     // We may re-create `render_pass` multiple times while processing
+     // `commands`. If we do, then we only want to perform a clear if there
+     // was an explicit `Clear` command. Otherwise, we want to preserve the
+@@ -161,6 +162,7 @@ impl WgpuContext3D {
+             front_buffer_resolve_texture_view: None,
+ 
+             buffer_command_encoder,
++            pending_texture_bytes: 0,
+             clear_color: None,
+             seen_clear_command: false,
+             scissor_rectangle: None,
+@@ -916,6 +918,7 @@ impl Context3D for WgpuContext3D {
+                     render_command_encoder.finish(),
+                 ]);
+                 self.buffer_staging_belt.recall();
++                self.pending_texture_bytes = 0;
+             }
+ 
+             Context3DCommand::SetVertexBufferAt {
+@@ -997,73 +1000,37 @@ impl Context3D for WgpuContext3D {
+                 let src_bytes_per_row = dest_format.block_copy_size(None).unwrap()
+                     * (source_width / dest_format.block_dimensions().0);
+ 
+-                let rows_per_image = source_height / dest_format.block_dimensions().1;
+-
+-                // Wgpu requires us to pad the image rows to a multiple of COPY_BYTES_PER_ROW_ALIGNMENT
+-                let dest_bytes_per_row =
+-                    if matches!(dest.texture.format(), wgpu::TextureFormat::Rgba8Unorm) {
+-                        (source_width * 4).next_multiple_of(COPY_BYTES_PER_ROW_ALIGNMENT)
+-                    } else {
+-                        src_bytes_per_row
+-                    };
+-                let dest_size = dest_bytes_per_row as u64 * rows_per_image as u64;
+-                assert!(
+-                    dest_bytes_per_row >= src_bytes_per_row && dest_size >= source.len() as u64
+-                );
+-
+-                let texture_buffer = self.descriptors.device.create_buffer(&BufferDescriptor {
+-                    label: None,
+-                    size: dest_size,
+-                    usage: BufferUsages::COPY_SRC,
+-                    mapped_at_creation: true,
+-                });
+-
+-                let mut texture_buffer_view = texture_buffer
+-                    .slice(..)
+-                    .get_mapped_range_mut()
+-                    .expect("Texture buffer must be mappable");
+-                if dest_bytes_per_row == src_bytes_per_row {
+-                    // No padding, we can copy everything in one go.
+-                    texture_buffer_view.copy_from_slice(source);
+-                } else {
+-                    // Copy row by row.
+-                    for (row, src) in source.chunks_exact(src_bytes_per_row as usize).enumerate() {
+-                        let row_start = row * dest_bytes_per_row as usize;
+-                        let (mut dest, mut padding) = texture_buffer_view
+-                            .slice(row_start..row_start + dest_bytes_per_row as usize)
+-                            .split_at(src_bytes_per_row as usize);
+-                        dest.copy_from_slice(src);
+-                        padding.fill(0);
+-                    }
+-                }
+-                drop(texture_buffer_view);
+-                texture_buffer.unmap();
+-
+-                self.buffer_command_encoder.copy_buffer_to_texture(
+-                    wgpu::TexelCopyBufferInfo {
+-                        buffer: &texture_buffer,
+-                        // The copy source uses the padded image data, with larger rows
+-                        layout: wgpu::TexelCopyBufferLayout {
+-                            offset: 0,
+-                            bytes_per_row: Some(dest_bytes_per_row),
+-                            rows_per_image: Some(rows_per_image),
+-                        },
+-                    },
+-                    wgpu::TexelCopyTextureInfo {
+-                        texture: &dest.texture,
+-                        mip_level: 0,
+-                        origin: wgpu::Origin3d {
+-                            x: 0,
+-                            y: 0,
+-                            z: layer,
+-                        },
+-                        aspect: wgpu::TextureAspect::All,
+-                    },
+-                    // The copy size uses the original image, with the original row size
+-                    wgpu::Extent3d {
+-                        width: source_width,
+-                        height: source_height,
+-                        depth_or_array_layers: 1,
++                // Queue writes accept tightly packed rows. Submit large asset uploads
++                // before ActionScript can accumulate a whole atlas set between draws.
++                let origin = wgpu::Origin3d {
++                    x: 0,
++                    y: 0,
++                    z: layer,
++                };
++                let extent = wgpu::Extent3d {
++                    width: source_width,
++                    height: source_height,
++                    depth_or_array_layers: 1,
++                };
++                let descriptors = &self.descriptors;
++                let pending = &mut self.pending_texture_bytes;
++                write_texture_in_strips(
++                    &descriptors.queue,
++                    &dest.texture,
++                    origin,
++                    source,
++                    src_bytes_per_row,
++                    extent,
++                    |bytes| {
++                        *pending += bytes;
++                        if *pending >= 4 * 1024 * 1024 {
++                            let submission = descriptors.queue.submit([]);
++                            descriptors.device.poll(wgpu::PollType::Wait {
++                                submission_index: Some(submission),
++                                timeout: None,
++                            }).expect("Stage3D texture upload must complete");
++                            *pending = 0;
++                        }
+                     },
+                 );
+             }
+diff --git a/render/wgpu/src/context3d/shader_pair.rs b/render/wgpu/src/context3d/shader_pair.rs
+index 761aea03..c56b1289 100644
+--- a/render/wgpu/src/context3d/shader_pair.rs
++++ b/render/wgpu/src/context3d/shader_pair.rs
+@@ -28,6 +28,20 @@ pub struct CompiledShaderProgram {
+     pub vertex_module: wgpu::ShaderModule,
+     pub fragment_module: wgpu::ShaderModule,
+     pub bind_group_layout: wgpu::BindGroupLayout,
++    pub pipelines: LruCache<PipelineKey, wgpu::RenderPipeline>,
++}
++
++const MOST_PIPELINES: NonZeroUsize = NonZeroUsize::new(32).unwrap();
++
++#[derive(Hash, Eq, PartialEq)]
++pub struct PipelineKey {
++    pub vertex_buffers: Vec<(wgpu::BufferAddress, Vec<wgpu::VertexAttribute>)>,
++    pub cull_mode: Option<wgpu::Face>,
++    pub depth_stencil: Option<wgpu::DepthStencilState>,
++    pub target_format: wgpu::TextureFormat,
++    pub blend: wgpu::BlendState,
++    pub write_mask: wgpu::ColorWrites,
++    pub sample_count: u32,
+ }
+ 
+ impl ShaderPairAgal {
+@@ -141,6 +155,7 @@ impl ShaderPairAgal {
+                     vertex_module,
+                     fragment_module,
+                     bind_group_layout,
++                    pipelines: LruCache::new(MOST_PIPELINES),
+                 }
+             })
+         })
+diff --git a/render/wgpu/src/descriptors.rs b/render/wgpu/src/descriptors.rs
+index 8d74e502..c5f8c37e 100644
+--- a/render/wgpu/src/descriptors.rs
++++ b/render/wgpu/src/descriptors.rs
+@@ -199,19 +199,19 @@ impl Quad {
+         let vertices_pos_color = [
+             PosColorVertex {
+                 position: [0.0, 0.0],
+-                color: [1.0, 1.0, 1.0, 1.0],
++                color: [255; 4],
+             },
+             PosColorVertex {
+                 position: [1.0, 0.0],
+-                color: [1.0, 1.0, 1.0, 1.0],
++                color: [255; 4],
+             },
+             PosColorVertex {
+                 position: [1.0, 1.0],
+-                color: [1.0, 1.0, 1.0, 1.0],
++                color: [255; 4],
+             },
+             PosColorVertex {
+                 position: [0.0, 1.0],
+-                color: [1.0, 1.0, 1.0, 1.0],
++                color: [255; 4],
+             },
+         ];
+         let filter_vertices = [
+diff --git a/render/wgpu/src/lib.rs b/render/wgpu/src/lib.rs
+index 1787a84b..b71aeb93 100644
+--- a/render/wgpu/src/lib.rs
++++ b/render/wgpu/src/lib.rs
+@@ -123,7 +123,7 @@ impl PosUvVertex {
+ #[derive(Copy, Clone, Debug, Pod, Zeroable)]
+ struct PosColorVertex {
+     position: [f32; 2],
+-    color: [f32; 4],
++    color: [u8; 4],
+ }
+ 
+ impl From<TessVertex> for PosColorVertex {
+@@ -131,10 +131,10 @@ impl From<TessVertex> for PosColorVertex {
+         Self {
+             position: [vertex.x, vertex.y],
+             color: [
+-                f32::from(vertex.color.r) / 255.0,
+-                f32::from(vertex.color.g) / 255.0,
+-                f32::from(vertex.color.b) / 255.0,
+-                f32::from(vertex.color.a) / 255.0,
++                vertex.color.r,
++                vertex.color.g,
++                vertex.color.b,
++                vertex.color.a,
+             ],
+         }
+     }
+@@ -213,6 +213,23 @@ impl QueueSyncHandle {
+             } => {
+                 let texture = as_texture(&handle);
+ 
++                #[cfg(not(target_family = "wasm"))]
++                if descriptors.backend == wgpu::Backend::Gl {
++                    let pitch = copy_area.width() * 4;
++                    let mut pixels = vec![0; pitch as usize * copy_area.height() as usize];
++                    frame.submit_direct(&descriptors);
++                    if utils::read_gl_texture(
++                        &descriptors.device,
++                        &texture.texture,
++                        copy_area,
++                        utils::GL_RGBA,
++                        &mut pixels,
++                    ) {
++                        let _ = descriptors.device.poll(wgpu::PollType::Poll);
++                        return with_rgba(&pixels, pitch);
++                    }
++                }
++
+                 let buffer_dimensions = BufferDimensions::new(
+                     copy_area.width() as usize,
+                     copy_area.height() as usize,
+diff --git a/render/wgpu/src/pipelines.rs b/render/wgpu/src/pipelines.rs
+index 30abd461..a0236ab7 100644
+--- a/render/wgpu/src/pipelines.rs
++++ b/render/wgpu/src/pipelines.rs
+@@ -30,7 +30,7 @@ pub const VERTEX_BUFFERS_DESCRIPTION_COLOR: [Option<wgpu::VertexBufferLayout>; 1
+         step_mode: wgpu::VertexStepMode::Vertex,
+         attributes: &vertex_attr_array![
+             0 => Float32x2,
+-            1 => Float32x4,
++            1 => Unorm8x4,
+         ],
+     })];
+ 
+diff --git a/render/wgpu/src/surface.rs b/render/wgpu/src/surface.rs
+index e6a40c1f..4d69cf94 100644
+--- a/render/wgpu/src/surface.rs
++++ b/render/wgpu/src/surface.rs
+@@ -127,24 +127,10 @@ impl Surface {
+ 
+         let mut num_masks = 0;
+         let mut mask_state = MaskState::NoMask;
+-        let chunks = chunk_blends(
+-            commands,
+-            descriptors,
+-            staging_belt,
+-            dynamic_transforms,
+-            draw_encoder,
+-            meshes,
+-            self.quality,
+-            target.width(),
+-            target.height(),
+-            match nearest_layer {
+-                LayerRef::Current => LayerRef::Parent(&target),
+-                layer => layer,
+-            },
+-            texture_pool,
+-        );
+-
+-        for chunk in chunks {
++        let mut draw_chunk = |chunk: Chunk,
++                              staging_belt: &mut wgpu::util::StagingBelt,
++                              draw_encoder: &mut Scope<'global, wgpu::CommandEncoder>,
++                              texture_pool: &mut TexturePool| {
+             match chunk {
+                 Chunk::Draw {
+                     chunk,
+@@ -240,7 +226,7 @@ impl Surface {
+                             match nearest_layer {
+                                 LayerRef::None => {
+                                     // An Alpha or Erase with no Layer above it should be ignored
+-                                    continue;
++                                    return;
+                                 }
+                                 LayerRef::Current => &target,
+                                 LayerRef::Parent(layer) => layer,
+@@ -345,7 +331,25 @@ impl Surface {
+                     render_pass.draw_indexed(0..6, 0, 0..1);
+                 }
+             }
+-        }
++        };
++
++        chunk_blends(
++            commands,
++            descriptors,
++            staging_belt,
++            dynamic_transforms,
++            draw_encoder,
++            meshes,
++            self.quality,
++            target.width(),
++            target.height(),
++            match nearest_layer {
++                LayerRef::Current => LayerRef::Parent(&target),
++                layer => layer,
++            },
++            texture_pool,
++            &mut draw_chunk,
++        );
+ 
+         // If nothing happened, ensure it's cleared so we don't operate on garbage data
+         target.ensure_cleared(draw_encoder);
+diff --git a/render/wgpu/src/surface/commands.rs b/render/wgpu/src/surface/commands.rs
+index ef382546..6ee8bb54 100644
+--- a/render/wgpu/src/surface/commands.rs
++++ b/render/wgpu/src/surface/commands.rs
+@@ -509,9 +509,10 @@ pub fn chunk_blends<'encoder, 'global: 'encoder>(
+     quality: StageQuality,
+     width: u32,
+     height: u32,
+-    nearest_layer: LayerRef,
++    nearest_layer: LayerRef<'encoder>,
+     texture_pool: &'encoder mut TexturePool,
+-) -> Vec<Chunk> {
++    draw_chunk: DrawChunk<'encoder, 'global>,
++) {
+     WgpuCommandHandler::new(
+         descriptors,
+         staging_belt,
+@@ -523,10 +524,20 @@ pub fn chunk_blends<'encoder, 'global: 'encoder>(
+         height,
+         nearest_layer,
+         texture_pool,
++        draw_chunk,
+     )
+     .chunk_blends(commands)
+ }
+ 
++pub type DrawChunk<'encoder, 'global> = &'encoder mut dyn FnMut(
++    Chunk,
++    &mut wgpu::util::StagingBelt,
++    &mut Scope<'global, wgpu::CommandEncoder>,
++    &mut TexturePool,
++);
++
++const MOST_LAYER_BYTES: u64 = 8 << 20;
++
+ struct WgpuCommandHandler<'encoder, 'global: 'encoder> {
+     descriptors: &'encoder Descriptors,
+     quality: StageQuality,
+@@ -540,8 +551,9 @@ struct WgpuCommandHandler<'encoder, 'global: 'encoder> {
+     texture_pool: &'encoder mut TexturePool,
+     emulate_lines: bool,
+ 
+-    result: Vec<Chunk>,
++    draw_chunk: DrawChunk<'encoder, 'global>,
+     current: Vec<DrawCommand>,
++    layers: u64,
+     transforms: BufferBuilder,
+     vertices: BufferBuilder,
+     needs_stencil: bool,
+@@ -561,6 +573,7 @@ impl<'encoder, 'global: 'encoder> WgpuCommandHandler<'encoder, 'global> {
+         height: u32,
+         nearest_layer: LayerRef<'encoder>,
+         texture_pool: &'encoder mut TexturePool,
++        draw_chunk: DrawChunk<'encoder, 'global>,
+     ) -> Self {
+         let transforms = Self::new_transforms(descriptors, dynamic_transforms);
+         let vertices = Self::new_vertices(descriptors, dynamic_transforms);
+@@ -583,8 +596,9 @@ impl<'encoder, 'global: 'encoder> WgpuCommandHandler<'encoder, 'global> {
+             texture_pool,
+             emulate_lines,
+ 
+-            result: vec![],
++            draw_chunk,
+             current: vec![],
++            layers: 0,
+             transforms,
+             vertices,
+             needs_stencil: false,
+@@ -612,31 +626,45 @@ impl<'encoder, 'global: 'encoder> WgpuCommandHandler<'encoder, 'global> {
+ 
+     /// Replaces every blend with a RenderBitmap, with the subcommands rendered out to a temporary texture
+     /// Every complex blend will be its own item, but every other draw will be chunked together
+-    fn chunk_blends(&mut self, commands: CommandList) -> Vec<Chunk> {
++    fn chunk_blends(&mut self, commands: CommandList) {
+         commands.execute(self);
++        self.flush();
++    }
+ 
+-        let current = mem::take(&mut self.current);
+-        let mut result = mem::take(&mut self.result);
+-        let needs_stencil = mem::take(&mut self.needs_stencil);
+-        let transforms = mem::replace(
+-            &mut self.transforms,
+-            Self::new_transforms(self.descriptors, self.dynamic_transforms),
+-        );
+-        let vertices = mem::replace(
+-            &mut self.vertices,
+-            Self::new_vertices(self.descriptors, self.dynamic_transforms),
++    fn emit(&mut self, chunk: Chunk) {
++        (self.draw_chunk)(
++            chunk,
++            self.staging_belt,
++            self.draw_encoder,
++            self.texture_pool,
+         );
++    }
+ 
+-        if !current.is_empty() {
+-            result.push(Chunk::Draw {
+-                chunk: current,
+-                needs_stencil,
+-                transforms,
+-                vertices,
+-            });
++    fn flush(&mut self) {
++        self.layers = 0;
++        if self.current.is_empty() {
++            return;
+         }
++        let chunk = Chunk::Draw {
++            chunk: mem::take(&mut self.current),
++            needs_stencil: self.needs_stencil,
++            transforms: mem::replace(
++                &mut self.transforms,
++                Self::new_transforms(self.descriptors, self.dynamic_transforms),
++            ),
++            vertices: mem::replace(
++                &mut self.vertices,
++                Self::new_vertices(self.descriptors, self.dynamic_transforms),
++            ),
++        };
++        self.emit(chunk);
++    }
+ 
+-        result
++    fn count_layers(&mut self, layers: u64) {
++        self.layers += layers;
++        if self.layers * u64::from(self.width) * u64::from(self.height) * 4 >= MOST_LAYER_BYTES {
++            self.flush();
++        }
+     }
+ 
+     fn add_to_current(
+@@ -681,18 +709,7 @@ impl<'encoder, 'global: 'encoder> WgpuCommandHandler<'encoder, 'global> {
+                 vertices_range.map(|v| v.start),
+             ));
+         } else {
+-            self.result.push(Chunk::Draw {
+-                chunk: mem::take(&mut self.current),
+-                needs_stencil: self.needs_stencil,
+-                transforms: mem::replace(
+-                    &mut self.transforms,
+-                    Self::new_transforms(self.descriptors, self.dynamic_transforms),
+-                ),
+-                vertices: mem::replace(
+-                    &mut self.vertices,
+-                    Self::new_vertices(self.descriptors, self.dynamic_transforms),
+-                ),
+-            });
++            self.flush();
+             let transform_range = self
+                 .transforms
+                 .add(&[transform])
+@@ -788,32 +805,21 @@ impl CommandHandler for WgpuCommandHandler<'_, '_> {
+                         blend_mode,
+                     },
+                 );
++                self.count_layers(1);
+             }
+             blend_type => {
+-                if !self.current.is_empty() {
+-                    self.result.push(Chunk::Draw {
+-                        chunk: mem::take(&mut self.current),
+-                        needs_stencil: self.needs_stencil,
+-                        transforms: mem::replace(
+-                            &mut self.transforms,
+-                            Self::new_transforms(self.descriptors, self.dynamic_transforms),
+-                        ),
+-                        vertices: mem::replace(
+-                            &mut self.vertices,
+-                            Self::new_vertices(self.descriptors, self.dynamic_transforms),
+-                        ),
+-                    });
+-                }
++                self.flush();
+                 let chunk_blend_mode = match blend_type {
+                     BlendType::Complex(complex) => ChunkBlendMode::Complex(complex),
+                     BlendType::Shader(shader) => ChunkBlendMode::Shader(shader),
+                     _ => unreachable!(),
+                 };
+-                self.result.push(Chunk::Blend {
++                let chunk = Chunk::Blend {
+                     texture: target.take_color_texture(),
+                     blend_mode: chunk_blend_mode,
+                     needs_stencil: self.num_masks > 0,
+-                });
++                };
++                self.emit(chunk);
+                 self.needs_stencil = self.num_masks > 0;
+             }
+         }
+@@ -1027,5 +1033,6 @@ impl CommandHandler for WgpuCommandHandler<'_, '_> {
+                 transform_buffer,
+             }
+         });
++        self.count_layers(2);
+     }
+ }
+diff --git a/render/wgpu/src/utils.rs b/render/wgpu/src/utils.rs
+index 179087b4..4c18e87a 100644
+--- a/render/wgpu/src/utils.rs
++++ b/render/wgpu/src/utils.rs
+@@ -128,6 +128,74 @@ impl BufferDescription for BufferDimensions {
+     }
+ }
+ 
++#[cfg(not(target_family = "wasm"))]
++pub fn gl_read_format(device: &wgpu::Device) -> Option<u32> {
++    use glow::HasContext;
++    let device = unsafe { device.as_hal::<wgpu::hal::api::Gles>() }?;
++    let bgra = device
++        .context()
++        .lock()
++        .supported_extensions()
++        .contains("GL_EXT_read_format_bgra");
++    Some(if bgra { glow::BGRA } else { glow::RGBA })
++}
++
++#[cfg(not(target_family = "wasm"))]
++pub fn read_gl_texture(
++    device: &wgpu::Device,
++    texture: &wgpu::Texture,
++    area: ruffle_render::bitmap::PixelRegion,
++    format: u32,
++    pixels: &mut [u8],
++) -> bool {
++    use glow::HasContext;
++    use wgpu::hal::{api::Gles, gles::TextureInner};
++    assert_eq!(
++        pixels.len(),
++        area.width() as usize * area.height() as usize * 4
++    );
++    unsafe {
++        let Some(texture) = texture.as_hal::<Gles>() else {
++            return false;
++        };
++        let TextureInner::Texture { raw, target } = texture.inner else {
++            return false;
++        };
++        let Some(device) = device.as_hal::<Gles>() else {
++            return false;
++        };
++        let gl = device.context().lock();
++        let Ok(framebuffer) = gl.create_framebuffer() else {
++            return false;
++        };
++        gl.bind_framebuffer(glow::READ_FRAMEBUFFER, Some(framebuffer));
++        gl.framebuffer_texture_2d(
++            glow::READ_FRAMEBUFFER,
++            glow::COLOR_ATTACHMENT0,
++            target,
++            Some(raw),
++            0,
++        );
++        gl.bind_buffer(glow::PIXEL_PACK_BUFFER, None);
++        gl.pixel_store_i32(glow::PACK_ROW_LENGTH, 0);
++        gl.read_pixels(
++            area.x_min as i32,
++            area.y_min as i32,
++            area.width() as i32,
++            area.height() as i32,
++            format,
++            glow::UNSIGNED_BYTE,
++            glow::PixelPackData::Slice(Some(pixels)),
++        );
++        gl.bind_framebuffer(glow::READ_FRAMEBUFFER, None);
++        gl.delete_framebuffer(framebuffer);
++    }
++    true
++}
++
++#[cfg(not(target_family = "wasm"))]
++pub const GL_RGBA: u32 = glow::RGBA;
++
+ pub fn capture_image<R, F: FnOnce(&[u8], u32) -> R>(
+     device: &wgpu::Device,
+     buffer: &wgpu::Buffer,
+@@ -311,3 +379,39 @@ impl<T> SampleCountMap<std::sync::OnceLock<T>> {
+         }
+     }
+ }
++
++pub fn write_texture_in_strips(
++    queue: &wgpu::Queue,
++    texture: &wgpu::Texture,
++    origin: wgpu::Origin3d,
++    source: &[u8],
++    bytes_per_row: u32,
++    extent: wgpu::Extent3d,
++    mut written: impl FnMut(u64),
++) {
++    const STRIP_BYTES: u32 = 4 << 20;
++    let block_height = texture.format().block_dimensions().1;
++    let strip = (STRIP_BYTES / bytes_per_row.max(1)).max(1) * block_height;
++    for y in (0..extent.height).step_by(strip as usize) {
++        let height = strip.min(extent.height - y);
++        queue.write_texture(
++            wgpu::TexelCopyTextureInfo {
++                texture,
++                mip_level: 0,
++                origin: wgpu::Origin3d {
++                    y: origin.y + y,
++                    ..origin
++                },
++                aspect: wgpu::TextureAspect::All,
++            },
++            &source[(y / block_height) as usize * bytes_per_row as usize..],
++            wgpu::TexelCopyBufferLayout {
++                offset: 0,
++                bytes_per_row: Some(bytes_per_row),
++                rows_per_image: None,
++            },
++            wgpu::Extent3d { height, ..extent },
++        );
++        written(u64::from(bytes_per_row) * u64::from(height.div_ceil(block_height)));
++    }
++}
