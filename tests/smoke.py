@@ -205,13 +205,14 @@ with tempfile.TemporaryDirectory() as folder, ThreadPoolExecutor(max_workers=1) 
     path.write_bytes(movie(b"\xff\xff\xff", when(b"go", leave)))
     play(path, 6)
     assert not finished
-    path.with_suffix(".json").write_text('{"url": "https://example.com/movie.swf", "parameters": {"go": 1}}')
+    details = path.with_name(path.name + ".json")
+    details.write_text('{"url": "https://example.com/movie.swf", "parameters": {"go": 1}}')
     play(path, 6)
     assert finished
     for broken in ("{", '{"url": 5}', '{"parameters": []}'):
-        path.with_suffix(".json").write_text(broken)
+        details.write_text(broken)
         assert not lib.retro_load_game(c.byref(game))
-    path.with_suffix(".json").unlink()
+    details.unlink()
 
     # A movie can load files beside it and nothing from anywhere else.
     inside = Path(folder, "inside")

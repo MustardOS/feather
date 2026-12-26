@@ -127,7 +127,7 @@ pub unsafe extern "C" fn retro_get_system_info(out: *mut SystemInfo) {
     if let Some(out) = unsafe { out.as_mut() } {
         *out = SystemInfo {
             name: c"Feather".as_ptr(),
-            version: c"0.2.0".as_ptr(),
+            version: c"0.2.1".as_ptr(),
             extensions: c"swf".as_ptr(),
             fullpath: true,
             block_extract: false,

@@ -14,7 +14,7 @@ Feather never reads files outside that folder and never uses the internet.
 
 Some games check which website they are on, or expect settings from the page
 around them. Give them both in a `.json` file named after the movie. For
-`Game.swf` that is `Game.json`:
+`Game.swf` that is `Game.swf.json`:
 
 ```json
 {

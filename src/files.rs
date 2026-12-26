@@ -76,8 +76,10 @@ pub struct Details {
 
 impl Details {
     pub fn beside(movie: &Path) -> Result<Self, String> {
-        let path = movie.with_extension("json");
-        let Ok(text) = std::fs::read_to_string(&path) else {
+        let mut path = movie.as_os_str().to_owned();
+        path.push(".json");
+        let path = Path::new(&path);
+        let Ok(text) = std::fs::read_to_string(path) else {
             return Ok(Self::default());
         };
         let name = path.file_name().unwrap_or_default().to_string_lossy();
