@@ -39,8 +39,8 @@ save folder. Save states are not supported.
 | Select | Switches the D-pad between arrow keys and pointer |
 | Start | Enter |
 
-Every button, the D-pad and both sticks can be changed in the core options. A
-mouse, touch screen and keyboard also work.
+Every button, the D-pad and both sticks can be changed in the core options.
+A mouse, touch screen and keyboard also work.
 
 ## Options
 
