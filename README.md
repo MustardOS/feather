@@ -57,10 +57,9 @@ mouse, touch screen and keyboard also work.
 | Cursor size | 75% to 200% | 100% |
 | Hide idle cursor | Never, 1 to 30 seconds | Never |
 
-Handheld builds start with Low quality, a 640x480 picture, a frame buffer of 3
-and Skip drawing enabled. Each buffered frame adds 1/60 of a second between a
-press and the picture. The largest picture, drawing size and frame buffer change
-after a restart.
+Handheld builds start with Low quality and a 640x480 picture. Each buffered
+frame adds 1/60 of a second between a press and the picture. The largest
+picture, drawing size and frame buffer change after a restart.
 
 ## Building
 
@@ -87,6 +86,11 @@ or set `ROUX` to its folder. `make package` also makes
 
 `make source` packs Feather, the patched Ruffle and every crate into one archive
 in `build`. That archive builds offline and does not need Java.
+
+GitHub builds every push to `main` and keeps the last three builds as releases.
+When the version in `Cargo.toml` is new, it also makes a release for it with
+that archive. Roux downloads the archive from there and checks its checksum, so
+it is never replaced.
 
 ## Licence
 

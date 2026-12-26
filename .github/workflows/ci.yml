@@ -1,0 +1,159 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  x86_64:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install a software graphics driver
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libvulkan1 mesa-vulkan-drivers
+      - name: Update Rust
+        run: |
+          rustup update stable
+          rustup default stable
+      - name: Build and test
+        run: make check
+      - name: Package core
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        run: |
+          install -Dm644 build/feather_libretro.so package/x86_64/feather_libretro.so
+          install -Dm644 feather_libretro.info package/x86_64/feather_libretro.info
+          install -Dm644 LICENSE package/x86_64/LICENSE
+          install -Dm644 README.md package/x86_64/README.md
+          tar --sort=name --mtime='UTC 2020-01-01' --owner=0 --group=0 --numeric-owner -C package/x86_64 -czf feather-libretro-x86_64.tar.gz .
+      - name: Upload release package
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-x86_64
+          path: feather-libretro-x86_64.tar.gz
+          if-no-files-found: error
+          retention-days: 1
+      - name: Pack source archive
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        run: make source
+      - name: Upload source archive
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        uses: actions/upload-artifact@v4
+        with:
+          name: source
+          path: build/feather-*.tar.xz
+          if-no-files-found: error
+          retention-days: 1
+
+  aarch64:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install cross compiler
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y gcc-aarch64-linux-gnu
+          rustup update stable
+          rustup default stable
+          rustup target add aarch64-unknown-linux-gnu
+      - name: Cross-build core
+        run: make handheld CROSS=aarch64-linux-gnu- RUST_BIN="$HOME/.cargo/bin"
+      - name: Verify architecture and exports
+        run: |
+          test "$(aarch64-linux-gnu-readelf -h build/handheld/feather_libretro.so | sed -n 's/^  Machine: *//p')" = "AArch64"
+          test "$(aarch64-linux-gnu-nm -D --defined-only build/handheld/feather_libretro.so | awk '$2 == "T" && $3 ~ /^retro_/ { count++ } END { print count + 0 }')" -eq 25
+      - name: Package core
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        run: |
+          install -Dm644 build/handheld/feather_libretro.so package/aarch64/feather_libretro.so
+          install -Dm644 feather_libretro.info package/aarch64/feather_libretro.info
+          install -Dm644 LICENSE package/aarch64/LICENSE
+          install -Dm644 README.md package/aarch64/README.md
+          tar --sort=name --mtime='UTC 2020-01-01' --owner=0 --group=0 --numeric-owner -C package/aarch64 -czf feather-libretro-aarch64.tar.gz .
+      - name: Upload release package
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-aarch64
+          path: feather-libretro-aarch64.tar.gz
+          if-no-files-found: error
+          retention-days: 1
+
+  release:
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    needs:
+      - x86_64
+      - aarch64
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    concurrency:
+      group: feather-release
+      cancel-in-progress: false
+    steps:
+      - name: Download release packages
+        uses: actions/download-artifact@v4
+        with:
+          pattern: release-*
+          path: release
+          merge-multiple: true
+      - name: Download source archive
+        uses: actions/download-artifact@v4
+        with:
+          name: source
+          path: source
+      - name: Publish source archive for a new version
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          archive=$(basename source/feather-*.tar.xz)
+          version=${archive#feather-}
+          version=${version%.tar.xz}
+          release_tag="v$version"
+          if ! gh release view "$release_tag" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release create "$release_tag" "source/$archive" \
+              --repo "$GITHUB_REPOSITORY" \
+              --target "$GITHUB_SHA" \
+              --title "Feather $version" \
+              --notes "Source archive with Ruffle and every crate, for building offline."
+          elif gh release view "$release_tag" --repo "$GITHUB_REPOSITORY" --json assets --jq '.assets[].name' | grep -Fxq "$archive"; then
+            echo "$release_tag already has $archive, which stays as it is."
+          else
+            gh release upload "$release_tag" "source/$archive" --repo "$GITHUB_REPOSITORY"
+          fi
+      - name: Generate checksums
+        run: |
+          cd release
+          sha256sum *.tar.gz > SHA256SUMS
+      - name: Publish release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          release_tag="ci-${GITHUB_RUN_NUMBER}"
+          if gh release view "$release_tag" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release upload "$release_tag" release/* --repo "$GITHUB_REPOSITORY" --clobber
+          else
+            gh release create "$release_tag" release/* \
+              --repo "$GITHUB_REPOSITORY" \
+              --target "$GITHUB_SHA" \
+              --title "Feather build ${GITHUB_RUN_NUMBER}" \
+              --notes "Automated Feather build from commit ${GITHUB_SHA}." \
+              --prerelease
+          fi
+      - name: Retain current and two previous releases
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          mapfile -t stale_tags < <(
+            gh api --paginate "repos/${GITHUB_REPOSITORY}/releases?per_page=100" \
+              --jq '.[] | select(.tag_name | startswith("ci-")) | .tag_name' |
+              tail -n +4
+          )
+          for stale_tag in "${stale_tags[@]}"; do
+            gh release delete "$stale_tag" --repo "$GITHUB_REPOSITORY" --cleanup-tag --yes
+          done

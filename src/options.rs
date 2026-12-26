@@ -155,7 +155,7 @@ static CHOICES: LazyLock<Vec<Choice>> = LazyLock::new(|| {
                     the picture.",
             category: c"picture",
             values: plain(&[c"0", c"1", c"2", c"3", c"4", c"5", c"6"]),
-            default: if HANDHELD { c"3" } else { c"0" },
+            default: c"0",
         },
         Choice {
             key: SKIP,
@@ -163,7 +163,7 @@ static CHOICES: LazyLock<Vec<Choice>> = LazyLock::new(|| {
             help: c"Repeats the last picture after a slow one, so sound and game speed stay steady.",
             category: c"picture",
             values: plain(&[c"Enabled", c"Disabled"]),
-            default: if HANDHELD { c"Enabled" } else { c"Disabled" },
+            default: c"Disabled",
         },
         Choice {
             key: DPAD,
