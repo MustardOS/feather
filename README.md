@@ -1,7 +1,11 @@
 # Feather
 
 Feather plays Flash games and movies (`.swf`) in Libretro frontends such as
-Pickles. It runs Ruffle 0.6.0 and draws with Vulkan or OpenGL ES 3.
+Pickles. It runs Ruffle 0.6.0. At startup Feather tries hardware Vulkan,
+then OpenGL ES 3. If both fail, it tries any CPU adapters the system
+graphics drivers offered through wgpu. Software rendering requires a
+compatible driver and can be slow. The core logs the selected backend,
+device type and adapter name.
 
 What plays depends on how much of Flash Ruffle supports and on the device's
 graphics driver.

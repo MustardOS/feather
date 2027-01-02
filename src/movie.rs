@@ -26,7 +26,7 @@ use std::{
 
 pub const SAMPLE_RATE: usize = 48000;
 pub const FPS: usize = 60;
-const STEP: Duration = Duration::from_micros(16_000);
+const STEP: Duration = Duration::from_nanos(1_000_000_000 / FPS as u64);
 const MOST_SKIPPED: u32 = 5;
 
 struct Audio {
@@ -58,7 +58,6 @@ pub struct Movie {
     pub width: u32,
     pub height: u32,
     pub pixels: Vec<u32>,
-    pub samples: [i16; SAMPLE_RATE / FPS * 2],
     input: Input,
     ahead: bool,
     skip_drawing: bool,
@@ -70,6 +69,54 @@ pub struct Movie {
 
 fn renderer<'a>(player: &'a mut MutexGuard<Player>) -> &'a mut WgpuRenderBackend<Screen> {
     <dyn Any>::downcast_mut(player.renderer_mut()).expect("Feather's own renderer")
+}
+
+// A software Vulkan ICD can be present alongside a real GLES GPU.
+// Keep CPU adapters in reserve until both hardware paths have been tried.
+fn open_renderer(width: u32, height: u32) -> Result<WgpuRenderBackend<Screen>, String> {
+    let mut software = Vec::new();
+    let mut errors = Vec::new();
+    let finish = |instance, adapter: wgpu::Adapter, device: wgpu::Device, queue| {
+        let info = adapter.get_info();
+        let screen = Screen::new(&device, width, height);
+        let descriptors = Arc::new(Descriptors::new(instance, adapter, device, queue));
+        let backend = WgpuRenderBackend::new(descriptors, screen).map_err(|e| e.to_string())?;
+        eprintln!("Feather: {:?} / {:?} / {}", info.backend, info.device_type, info.name);
+        Ok::<_, String>(backend)
+    };
+
+    for api in [wgpu::Backends::VULKAN, wgpu::Backends::GL] {
+        let attempt = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let instance = create_wgpu_instance(api, Default::default(), None);
+            let (adapter, device, queue) = pollster::block_on(request_adapter_and_device(
+                api, &instance, None, wgpu::PowerPreference::LowPower,
+            )).map_err(|e| e.to_string())?;
+            if adapter.get_info().device_type == wgpu::DeviceType::Cpu {
+                software.push((instance, adapter, device, queue));
+                return Ok(None);
+            }
+            finish(instance, adapter, device, queue).map(Some)
+        }));
+        match attempt {
+            Ok(Ok(Some(renderer))) => return Ok(renderer),
+            Ok(Ok(None)) => (),
+            Ok(Err(error)) => {
+                eprintln!("Feather: {api:?} unavailable: {error}");
+                errors.push(format!("{api:?}: {error}"));
+            }
+            Err(_) => errors.push(format!("{api:?}: renderer initialization failed")),
+        }
+    }
+    for (instance, adapter, device, queue) in software {
+        match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            finish(instance, adapter, device, queue)
+        })) {
+            Ok(Ok(renderer)) => return Ok(renderer),
+            Ok(Err(error)) => errors.push(error),
+            Err(_) => errors.push("Software renderer initialization failed".into()),
+        }
+    }
+    Err(errors.join("; "))
 }
 
 impl Movie {
@@ -88,18 +135,7 @@ impl Movie {
         let scale = if options.fit { fit } else { fit.min(1.0) };
         let width = (w * scale).round().max(1.0) as u32;
         let height = (h * scale).round().max(1.0) as u32;
-        let backends = wgpu::Backends::VULKAN | wgpu::Backends::GL;
-        let instance = create_wgpu_instance(backends, Default::default(), None);
-        let (adapter, device, queue) = pollster::block_on(request_adapter_and_device(
-            backends,
-            &instance,
-            None,
-            wgpu::PowerPreference::LowPower,
-        ))
-        .map_err(|e| e.to_string())?;
-        let screen = Screen::new(&device, width, height);
-        let descriptors = Arc::new(Descriptors::new(instance, adapter, device, queue));
-        let renderer = WgpuRenderBackend::new(descriptors, screen).map_err(|e| e.to_string())?;
+        let renderer = open_renderer(width, height)?;
         let mixer = AudioMixer::new(2, SAMPLE_RATE as u32);
         let audio = mixer.proxy();
         let executor = NullExecutor::new();
@@ -128,7 +164,6 @@ impl Movie {
             width,
             height,
             pixels: vec![0; (width * height) as usize],
-            samples: [0; SAMPLE_RATE / FPS * 2],
             input: Input::default(),
             ahead: options.buffer_frames > 0,
             skip_drawing: options.skip_drawing,
@@ -143,15 +178,15 @@ impl Movie {
         self.quit.load(Relaxed)
     }
 
-    pub fn step(&mut self, input: Input) -> bool {
+    pub fn step(&mut self, input: Input, samples: &mut [i16]) -> bool {
         let started = Instant::now();
-        self.tick(input);
+        self.tick(input, samples);
         let changed = self.render();
         self.behind = (self.behind + started.elapsed()).saturating_sub(STEP).min(STEP * 4);
         changed
     }
 
-    fn tick(&mut self, input: Input) {
+    fn tick(&mut self, input: Input, samples: &mut [i16]) {
         self.executor.run();
         let mut player = self.player.lock().unwrap();
         let changed = self.input.keys ^ input.keys;
@@ -197,7 +232,7 @@ impl Movie {
         }
         self.input = input;
         player.tick(FloatDuration::from_secs(1.0 / FPS as f64));
-        self.audio.mix(&mut self.samples);
+        self.audio.mix(samples);
         let (tidy, grown) = self.memory.look();
         if tidy {
             player.tidy_pictures();

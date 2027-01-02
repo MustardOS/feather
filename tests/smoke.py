@@ -85,7 +85,10 @@ def environment(command, data):
 def video(data, w, h, pitch):
     global last_image
     if data:
-        last_image = c.string_at(data, pitch * h)
+        # Libretro XRGB8888 leaves the upper byte unspecified (opaque on Mali BGRA).
+        image = bytearray(c.string_at(data, pitch * h))
+        image[3 if sys.byteorder == "little" else 0::4] = bytes(w * h)
+        last_image = bytes(image)
     frames.append((w, h, pitch, struct.unpack_from("=I", last_image)[0]))
 
 @c.CFUNCTYPE(c.c_size_t, c.POINTER(c.c_int16), c.c_size_t)

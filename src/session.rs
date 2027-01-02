@@ -10,7 +10,7 @@ pub struct Frame {
     pub changed: bool,
     pub finished: bool,
     pub pixels: Vec<u32>,
-    pub samples: [i16; SAMPLE_RATE / FPS * 2],
+    pub samples: Vec<i16>,
 }
 impl Frame {
     fn blank(pixel_count: usize) -> Self {
@@ -18,7 +18,7 @@ impl Frame {
             changed: false,
             finished: false,
             pixels: vec![0; pixel_count],
-            samples: [0; SAMPLE_RATE / FPS * 2],
+            samples: vec![0; SAMPLE_RATE / FPS * 2],
         }
     }
 }
@@ -27,6 +27,7 @@ struct Step {
     quality: StageQuality,
     skip_drawing: bool,
     input: Input,
+    samples: Vec<i16>,
     pixels: Vec<u32>,
 }
 
@@ -75,7 +76,7 @@ impl Session {
                         movie.set_quality(quality);
                     }
                     movie.set_skip_drawing(step.skip_drawing);
-                    let changed = movie.step(step.input);
+                    let changed = movie.step(step.input, &mut step.samples);
                     if changed {
                         mem::swap(&mut movie.pixels, &mut step.pixels);
                     }
@@ -83,7 +84,7 @@ impl Session {
                         changed,
                         finished: movie.finished(),
                         pixels: step.pixels,
-                        samples: movie.samples,
+                        samples: step.samples,
                     };
                     if send.send(frame).is_err() {
                         break;
@@ -116,6 +117,8 @@ impl Session {
                 quality: self.options.quality,
                 skip_drawing: self.options.skip_drawing,
                 input,
+                // Recycle the last delivered audio block with the next render request.
+                samples: mem::take(&mut self.frame.samples),
                 pixels,
             })
             .map_err(|_| ())?;

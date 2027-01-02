@@ -262,7 +262,14 @@ pub extern "C" fn retro_run() {
                 m.last_cursor = Some(cursor);
             }
             if let Some(batch) = cb.batch {
-                batch(m.frame.samples.as_ptr(), m.frame.samples.len() / 2);
+                let mut samples = m.frame.samples.as_slice();
+                while !samples.is_empty() {
+                    let used = batch(samples.as_ptr(), samples.len() / 2);
+                    if used == 0 || used >= samples.len() / 2 {
+                        break;
+                    }
+                    samples = &samples[used * 2..];
+                }
             } else if let Some(audio) = cb.audio {
                 for pair in m.frame.samples.chunks_exact(2) {
                     audio(pair[0], pair[1]);
